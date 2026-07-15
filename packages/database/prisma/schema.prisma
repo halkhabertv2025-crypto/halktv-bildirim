@@ -1,0 +1,1074 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/client"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrganizationStatus {
+  ACTIVE    @map("active")
+  SUSPENDED @map("suspended")
+  ARCHIVED  @map("archived")
+
+  @@map("organization_status")
+}
+
+enum UserStatus {
+  INVITED  @map("invited")
+  ACTIVE   @map("active")
+  LOCKED   @map("locked")
+  DISABLED @map("disabled")
+
+  @@map("user_status")
+}
+
+enum ApiKeyStatus {
+  ACTIVE  @map("active")
+  REVOKED @map("revoked")
+  EXPIRED @map("expired")
+
+  @@map("api_key_status")
+}
+
+enum MfaMethodType {
+  TOTP          @map("totp")
+  WEBAUTHN      @map("webauthn")
+  RECOVERY_CODE @map("recovery_code")
+
+  @@map("mfa_method_type")
+}
+
+enum PlatformType {
+  WEB     @map("web")
+  ANDROID @map("android")
+  IOS     @map("ios")
+
+  @@map("platform_type")
+}
+
+enum SubscriptionStatus {
+  ACTIVE       @map("active")
+  UNSUBSCRIBED @map("unsubscribed")
+  INVALID      @map("invalid")
+  EXPIRED      @map("expired")
+  BLOCKED      @map("blocked")
+
+  @@map("subscription_status")
+}
+
+enum ProviderType {
+  FCM      @map("fcm")
+  WEB_PUSH @map("web_push")
+
+  @@map("provider_type")
+}
+
+enum DeviceEnvironment {
+  PRODUCTION  @map("production")
+  STAGING     @map("staging")
+  DEVELOPMENT @map("development")
+
+  @@map("device_environment")
+}
+
+enum NotificationStatus {
+  DRAFT            @map("draft")
+  PENDING_APPROVAL @map("pending_approval")
+  APPROVED         @map("approved")
+  SCHEDULED        @map("scheduled")
+  QUEUED           @map("queued")
+  SENDING          @map("sending")
+  COMPLETED        @map("completed")
+  PARTIALLY_FAILED @map("partially_failed")
+  FAILED           @map("failed")
+  CANCELLED        @map("cancelled")
+
+  @@map("notification_status")
+}
+
+enum NotificationPriority {
+  LOW      @map("low")
+  NORMAL   @map("normal")
+  HIGH     @map("high")
+  BREAKING @map("breaking")
+
+  @@map("notification_priority")
+}
+
+enum TargetType {
+  ALL           @map("all")
+  PLATFORM      @map("platform")
+  TOPIC         @map("topic")
+  SEGMENT       @map("segment")
+  DEVICE        @map("device")
+  EXTERNAL_USER @map("external_user")
+  TEST_GROUP    @map("test_group")
+
+  @@map("target_type")
+}
+
+enum JobStatus {
+  PENDING    @map("pending")
+  QUEUED     @map("queued")
+  PROCESSING @map("processing")
+  COMPLETED  @map("completed")
+  FAILED     @map("failed")
+  CANCELLED  @map("cancelled")
+
+  @@map("job_status")
+}
+
+enum ApprovalStatus {
+  PENDING   @map("pending")
+  APPROVED  @map("approved")
+  REJECTED  @map("rejected")
+  CANCELLED @map("cancelled")
+
+  @@map("approval_status")
+}
+
+enum TemplateStatus {
+  ACTIVE   @map("active")
+  ARCHIVED @map("archived")
+
+  @@map("template_status")
+}
+
+enum DeliveryStatus {
+  PENDING       @map("pending")
+  ACCEPTED      @map("accepted")
+  DELIVERED     @map("delivered")
+  FAILED        @map("failed")
+  INVALID_TOKEN @map("invalid_token")
+  UNSUBSCRIBED  @map("unsubscribed")
+  THROTTLED     @map("throttled")
+  EXPIRED       @map("expired")
+  UNKNOWN       @map("unknown")
+
+  @@map("delivery_status")
+}
+
+enum EventType {
+  SENT         @map("sent")
+  ACCEPTED     @map("accepted")
+  DELIVERED    @map("delivered")
+  DISPLAYED    @map("displayed")
+  OPENED       @map("opened")
+  CLICKED      @map("clicked")
+  DISMISSED    @map("dismissed")
+  FAILED       @map("failed")
+  UNSUBSCRIBED @map("unsubscribed")
+
+  @@map("event_type")
+}
+
+enum WebhookDeliveryStatus {
+  PENDING   @map("pending")
+  SUCCESS   @map("success")
+  FAILED    @map("failed")
+  ABANDONED @map("abandoned")
+
+  @@map("webhook_delivery_status")
+}
+
+model Organization {
+  id              String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name            String             @db.VarChar(160)
+  slug            String             @db.VarChar(80)
+  status          OrganizationStatus @default(ACTIVE)
+  defaultTimezone String             @default("UTC") @map("default_timezone") @db.VarChar(64)
+  defaultLocale   String             @default("tr-TR") @map("default_locale") @db.VarChar(16)
+  createdAt       DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt       DateTime?          @map("deleted_at") @db.Timestamptz(6)
+
+  settings                 OrganizationSettings?
+  users                    User[]
+  roles                    Role[]
+  apiKeys                  ApiKey[]
+  ipAllowlistEntries       IpAllowlistEntry[]
+  providerConfigs          ProviderConfig[]
+  externalUsers            ExternalUser[]
+  devices                  Device[]
+  pushSubscriptions        PushSubscription[]
+  topics                   Topic[]
+  segments                 Segment[]
+  templates                Template[]
+  notifications            Notification[]
+  testRecipients           NotificationTestRecipient[]
+  notificationJobs         NotificationJob[]
+  deliveryAttempts         DeliveryAttempt[]
+  notificationEvents       NotificationEvent[]
+  notificationMetricsDaily NotificationMetricsDaily[]
+  audienceMetricsDaily     AudienceMetricsDaily[]
+  webhookEndpoints         WebhookEndpoint[]
+  outboxEvents             OutboxEvent[]
+  deadLetterItems          DeadLetterItem[]
+  idempotencyRecords       IdempotencyRecord[]
+  auditLogs                AuditLog[]
+  securityEvents           SecurityEvent[]
+
+  @@index([status], map: "organizations_status_idx")
+  @@map("organizations")
+}
+
+model OrganizationSettings {
+  organizationId                    String    @id @map("organization_id") @db.Uuid
+  requireMfaForAdmins               Boolean   @default(true) @map("require_mfa_for_admins")
+  requireApprovalOverRecipientCount Int       @default(50000) @map("require_approval_over_recipient_count")
+  breakingNewsRequiresApproval      Boolean   @default(true) @map("breaking_news_requires_approval")
+  maxNotificationsPerMinute         Int       @default(10) @map("max_notifications_per_minute")
+  quietHoursEnabled                 Boolean   @default(false) @map("quiet_hours_enabled")
+  quietHoursStart                   DateTime? @map("quiet_hours_start") @db.Time(6)
+  quietHoursEnd                     DateTime? @map("quiet_hours_end") @db.Time(6)
+  retentionDeliveryAttemptDays      Int       @default(90) @map("retention_delivery_attempt_days")
+  retentionEventDays                Int       @default(365) @map("retention_event_days")
+  retentionAuditDays                Int       @default(730) @map("retention_audit_days")
+  version                           Int       @default(1)
+  createdAt                         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "organization_settings_org_fk")
+
+  @@map("organization_settings")
+}
+
+model User {
+  id                String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId    String     @map("organization_id") @db.Uuid
+  email             String     @db.Citext
+  displayName       String     @map("display_name") @db.VarChar(160)
+  passwordHash      String?    @map("password_hash") @db.VarChar(255)
+  status            UserStatus @default(INVITED)
+  emailVerifiedAt   DateTime?  @map("email_verified_at") @db.Timestamptz(6)
+  lastLoginAt       DateTime?  @map("last_login_at") @db.Timestamptz(6)
+  failedLoginCount  Int        @default(0) @map("failed_login_count")
+  lockedUntil       DateTime?  @map("locked_until") @db.Timestamptz(6)
+  passwordChangedAt DateTime?  @map("password_changed_at") @db.Timestamptz(6)
+  createdByUserId   String?    @map("created_by_user_id") @db.Uuid
+  createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt         DateTime?  @map("deleted_at") @db.Timestamptz(6)
+
+  organization               Organization                @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "users_organization_fk")
+  createdBy                  User?                       @relation("UserCreator", fields: [createdByUserId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "users_created_by_fk")
+  createdUsers               User[]                      @relation("UserCreator")
+  roles                      UserRole[]                  @relation("UserRoleUser")
+  assignedRoleMemberships    UserRole[]                  @relation("UserRoleAssigner")
+  mfaMethods                 UserMfaMethod[]
+  mfaRecoveryCodes           MfaRecoveryCode[]
+  sessions                   Session[]
+  createdApiKeys             ApiKey[]                    @relation("ApiKeyCreator")
+  createdIpAllowlistEntries  IpAllowlistEntry[]          @relation("IpAllowlistCreator")
+  createdSegments            Segment[]                   @relation("SegmentCreator")
+  createdTemplates           Template[]                  @relation("TemplateCreator")
+  createdNotifications       Notification[]              @relation("NotificationCreator")
+  approvedNotifications      Notification[]              @relation("NotificationApprover")
+  requestedApprovals         NotificationApproval[]      @relation("ApprovalRequester")
+  reviewedApprovals          NotificationApproval[]      @relation("ApprovalReviewer")
+  createdTestRecipients      NotificationTestRecipient[] @relation("TestRecipientCreator")
+  createdWebhookEndpoints    WebhookEndpoint[]           @relation("WebhookEndpointCreator")
+  resolvedDeadLetterItems    DeadLetterItem[]            @relation("DeadLetterResolver")
+  auditLogs                  AuditLog[]                  @relation("AuditActorUser")
+  securityEvents             SecurityEvent[]             @relation("SecurityEventUser")
+  acknowledgedSecurityEvents SecurityEvent[]             @relation("SecurityEventAcknowledger")
+
+  @@index([organizationId, lastLoginAt(sort: Desc)], map: "users_last_login_idx")
+  @@map("users")
+}
+
+model Role {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  name           String   @db.VarChar(80)
+  slug           String   @db.VarChar(80)
+  description    String?  @db.VarChar(500)
+  isSystem       Boolean  @default(false) @map("is_system")
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization    Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "roles_organization_fk")
+  rolePermissions RolePermission[]
+  userRoles       UserRole[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String   @unique(map: "permissions_code_uq") @db.VarChar(120)
+  description String?  @db.VarChar(500)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  rolePermissions RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String   @map("role_id") @db.Uuid
+  permissionId String   @map("permission_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "role_permissions_role_fk")
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "role_permissions_permission_fk")
+
+  @@id([roleId, permissionId], map: "role_permissions_pkey")
+  @@map("role_permissions")
+}
+
+model UserRole {
+  userId           String   @map("user_id") @db.Uuid
+  roleId           String   @map("role_id") @db.Uuid
+  assignedByUserId String?  @map("assigned_by_user_id") @db.Uuid
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user       User  @relation("UserRoleUser", fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "user_roles_user_fk")
+  role       Role  @relation(fields: [roleId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "user_roles_role_fk")
+  assignedBy User? @relation("UserRoleAssigner", fields: [assignedByUserId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "user_roles_assigned_by_fk")
+
+  @@id([userId, roleId], map: "user_roles_pkey")
+  @@map("user_roles")
+}
+
+model UserMfaMethod {
+  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId           String        @map("user_id") @db.Uuid
+  methodType       MfaMethodType @map("method_type")
+  label            String?       @db.VarChar(120)
+  secretCiphertext Bytes?        @map("secret_ciphertext") @db.ByteA
+  credentialId     Bytes?        @map("credential_id") @db.ByteA
+  publicKey        Bytes?        @map("public_key") @db.ByteA
+  signCount        BigInt?       @map("sign_count") @db.BigInt
+  isPrimary        Boolean       @default(false) @map("is_primary")
+  verifiedAt       DateTime?     @map("verified_at") @db.Timestamptz(6)
+  lastUsedAt       DateTime?     @map("last_used_at") @db.Timestamptz(6)
+  createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  revokedAt        DateTime?     @map("revoked_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "user_mfa_methods_user_fk")
+
+  @@map("user_mfa_methods")
+}
+
+model MfaRecoveryCode {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  codeHash  String    @unique(map: "mfa_recovery_codes_hash_uq") @map("code_hash") @db.VarChar(255)
+  usedAt    DateTime? @map("used_at") @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "mfa_recovery_codes_user_fk")
+
+  @@map("mfa_recovery_codes")
+}
+
+model Session {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId           String    @map("user_id") @db.Uuid
+  refreshTokenHash String    @unique(map: "sessions_refresh_hash_uq") @map("refresh_token_hash") @db.VarChar(255)
+  familyId         String    @default(dbgenerated("gen_random_uuid()")) @map("family_id") @db.Uuid
+  userAgent        String?   @map("user_agent") @db.VarChar(1024)
+  ipAddress        String?   @map("ip_address") @db.Inet
+  expiresAt        DateTime  @map("expires_at") @db.Timestamptz(6)
+  lastUsedAt       DateTime? @map("last_used_at") @db.Timestamptz(6)
+  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz(6)
+  revokeReason     String?   @map("revoke_reason") @db.VarChar(255)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "sessions_user_fk")
+
+  @@index([familyId], map: "sessions_family_idx")
+  @@map("sessions")
+}
+
+model ApiKey {
+  id              String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId  String       @map("organization_id") @db.Uuid
+  name            String       @db.VarChar(160)
+  keyPrefix       String       @map("key_prefix") @db.VarChar(16)
+  keyHash         String       @unique(map: "api_keys_hash_uq") @map("key_hash") @db.VarChar(255)
+  status          ApiKeyStatus @default(ACTIVE)
+  scopes          String[]
+  allowedIps      String[]     @default([]) @map("allowed_ips") @db.Inet
+  expiresAt       DateTime?    @map("expires_at") @db.Timestamptz(6)
+  lastUsedAt      DateTime?    @map("last_used_at") @db.Timestamptz(6)
+  createdByUserId String       @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  revokedAt       DateTime?    @map("revoked_at") @db.Timestamptz(6)
+  deletedAt       DateTime?    @map("deleted_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "api_keys_organization_fk")
+  createdBy    User         @relation("ApiKeyCreator", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "api_keys_created_by_fk")
+  auditLogs    AuditLog[]   @relation("AuditActorApiKey")
+
+  @@map("api_keys")
+}
+
+model IpAllowlistEntry {
+  id              String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId  String              @map("organization_id") @db.Uuid
+  cidr            Unsupported("cidr")
+  description     String?             @db.VarChar(255)
+  appliesToAdmin  Boolean             @default(false) @map("applies_to_admin")
+  appliesToApi    Boolean             @default(false) @map("applies_to_api")
+  enabled         Boolean             @default(true)
+  createdByUserId String              @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "ip_allowlist_organization_fk")
+  createdBy    User         @relation("IpAllowlistCreator", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "ip_allowlist_created_by_fk")
+
+  @@unique([organizationId, cidr], map: "ip_allowlist_org_cidr_uq")
+  @@map("ip_allowlist_entries")
+}
+
+model ProviderConfig {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId    String            @map("organization_id") @db.Uuid
+  provider          ProviderType
+  name              String            @db.VarChar(160)
+  environment       DeviceEnvironment
+  enabled           Boolean           @default(false)
+  projectIdentifier String?           @map("project_identifier") @db.VarChar(255)
+  publicKey         String?           @map("public_key") @db.Text
+  secretReference   String?           @map("secret_reference") @db.VarChar(500)
+  config            Json              @default("{}") @db.JsonB
+  version           Int               @default(1)
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime          @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt         DateTime?         @map("deleted_at") @db.Timestamptz(6)
+
+  organization      Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "provider_configs_organization_fk")
+  pushSubscriptions PushSubscription[]
+  deliveryBatches   DeliveryBatch[]
+
+  @@map("provider_configs")
+}
+
+model ExternalUser {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  externalId     String    @map("external_id") @db.VarChar(190)
+  locale         String?   @db.VarChar(16)
+  countryCode    String?   @map("country_code") @db.Char(2)
+  city           String?   @db.VarChar(120)
+  attributes     Json      @default("{}") @db.JsonB
+  firstSeenAt    DateTime  @default(now()) @map("first_seen_at") @db.Timestamptz(6)
+  lastSeenAt     DateTime  @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt      DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "external_users_organization_fk")
+  devices      Device[]
+  targets      NotificationTarget[]
+  events       NotificationEvent[]
+
+  @@index([attributes], type: Gin, map: "external_users_attributes_gin")
+  @@map("external_users")
+}
+
+model Device {
+  id             String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId String            @map("organization_id") @db.Uuid
+  externalUserId String?           @map("external_user_id") @db.Uuid
+  platform       PlatformType
+  environment    DeviceEnvironment
+  installationId String            @map("installation_id") @db.VarChar(190)
+  appVersion     String?           @map("app_version") @db.VarChar(64)
+  sdkVersion     String?           @map("sdk_version") @db.VarChar(64)
+  osName         String?           @map("os_name") @db.VarChar(64)
+  osVersion      String?           @map("os_version") @db.VarChar(64)
+  browserName    String?           @map("browser_name") @db.VarChar(64)
+  browserVersion String?           @map("browser_version") @db.VarChar(64)
+  deviceModel    String?           @map("device_model") @db.VarChar(160)
+  locale         String?           @db.VarChar(16)
+  timezone       String?           @db.VarChar(64)
+  countryCode    String?           @map("country_code") @db.Char(2)
+  ipAddress      String?           @map("ip_address") @db.Inet
+  userAgent      String?           @map("user_agent") @db.VarChar(1024)
+  firstSeenAt    DateTime          @default(now()) @map("first_seen_at") @db.Timestamptz(6)
+  lastSeenAt     DateTime          @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+  deletedAt      DateTime?         @map("deleted_at") @db.Timestamptz(6)
+
+  organization      Organization                @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "devices_organization_fk")
+  externalUser      ExternalUser?               @relation(fields: [externalUserId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "devices_external_user_fk")
+  pushSubscriptions PushSubscription[]
+  topics            DeviceTopic[]
+  targets           NotificationTarget[]
+  testRecipients    NotificationTestRecipient[]
+  events            NotificationEvent[]
+
+  @@map("devices")
+}
+
+model PushSubscription {
+  id                  String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId      String             @map("organization_id") @db.Uuid
+  deviceId            String             @map("device_id") @db.Uuid
+  providerConfigId    String             @map("provider_config_id") @db.Uuid
+  platform            PlatformType
+  status              SubscriptionStatus @default(ACTIVE)
+  tokenFingerprint    String?            @map("token_fingerprint") @db.Char(64)
+  tokenCiphertext     Bytes?             @map("token_ciphertext") @db.ByteA
+  endpoint            String?            @db.Text
+  endpointFingerprint String?            @map("endpoint_fingerprint") @db.Char(64)
+  p256dhKey           String?            @map("p256dh_key") @db.Text
+  authKey             String?            @map("auth_key") @db.Text
+  permission          String?            @db.VarChar(32)
+  subscribedAt        DateTime           @default(now()) @map("subscribed_at") @db.Timestamptz(6)
+  unsubscribedAt      DateTime?          @map("unsubscribed_at") @db.Timestamptz(6)
+  lastValidatedAt     DateTime?          @map("last_validated_at") @db.Timestamptz(6)
+  lastSuccessAt       DateTime?          @map("last_success_at") @db.Timestamptz(6)
+  lastFailureAt       DateTime?          @map("last_failure_at") @db.Timestamptz(6)
+  failureCount        Int                @default(0) @map("failure_count")
+  invalidReason       String?            @map("invalid_reason") @db.VarChar(255)
+  expiresAt           DateTime?          @map("expires_at") @db.Timestamptz(6)
+  createdAt           DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt           DateTime?          @map("deleted_at") @db.Timestamptz(6)
+
+  organization     Organization        @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_organization_fk")
+  device           Device              @relation(fields: [deviceId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "push_subscriptions_device_fk")
+  providerConfig   ProviderConfig      @relation(fields: [providerConfigId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_provider_config_fk")
+  deliveryAttempts DeliveryAttempt[]
+  events           NotificationEvent[]
+
+  @@map("push_subscriptions")
+}
+
+model Topic {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  name           String    @db.VarChar(160)
+  slug           String    @db.VarChar(80)
+  description    String?   @db.VarChar(500)
+  isDefault      Boolean   @default(false) @map("is_default")
+  isPublic       Boolean   @default(true) @map("is_public")
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt      DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "topics_organization_fk")
+  devices      DeviceTopic[]
+  targets      NotificationTarget[]
+
+  @@map("topics")
+}
+
+model DeviceTopic {
+  deviceId       String    @map("device_id") @db.Uuid
+  topicId        String    @map("topic_id") @db.Uuid
+  subscribedAt   DateTime  @default(now()) @map("subscribed_at") @db.Timestamptz(6)
+  source         String    @db.VarChar(32)
+  unsubscribedAt DateTime? @map("unsubscribed_at") @db.Timestamptz(6)
+
+  device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "device_topics_device_fk")
+  topic  Topic  @relation(fields: [topicId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "device_topics_topic_fk")
+
+  @@id([deviceId, topicId], map: "device_topics_pkey")
+  @@map("device_topics")
+}
+
+model Segment {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId  String    @map("organization_id") @db.Uuid
+  name            String    @db.VarChar(160)
+  slug            String    @db.VarChar(80)
+  description     String?   @db.VarChar(500)
+  ruleTree        Json      @map("rule_tree") @db.JsonB
+  estimatedCount  BigInt?   @map("estimated_count") @db.BigInt
+  estimatedAt     DateTime? @map("estimated_at") @db.Timestamptz(6)
+  isDynamic       Boolean   @default(true) @map("is_dynamic")
+  version         Int       @default(1)
+  createdByUserId String    @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt       DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "segments_organization_fk")
+  createdBy    User                 @relation("SegmentCreator", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "segments_created_by_fk")
+  snapshots    SegmentSnapshot[]
+  targets      NotificationTarget[]
+
+  @@index([ruleTree], type: Gin, map: "segments_rule_tree_gin")
+  @@map("segments")
+}
+
+model SegmentSnapshot {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  segmentId      String?   @map("segment_id") @db.Uuid
+  notificationId String?   @map("notification_id") @db.Uuid
+  recipientCount BigInt    @map("recipient_count") @db.BigInt
+  storageUri     String?   @map("storage_uri") @db.VarChar(2048)
+  recipientHash  String    @map("recipient_hash") @db.Char(64)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt      DateTime? @map("expires_at") @db.Timestamptz(6)
+
+  segment      Segment?      @relation(fields: [segmentId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "segment_snapshots_segment_fk")
+  notification Notification? @relation(fields: [notificationId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "segment_snapshots_notification_fk")
+
+  @@map("segment_snapshots")
+}
+
+model Template {
+  id                 String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId     String         @map("organization_id") @db.Uuid
+  name               String         @db.VarChar(160)
+  slug               String         @db.VarChar(80)
+  status             TemplateStatus @default(ACTIVE)
+  titleTemplate      String         @map("title_template") @db.VarChar(160)
+  bodyTemplate       String         @map("body_template") @db.VarChar(500)
+  imageUrlTemplate   String?        @map("image_url_template") @db.VarChar(2048)
+  clickUrlTemplate   String?        @map("click_url_template") @db.VarChar(2048)
+  customDataTemplate Json           @default("{}") @map("custom_data_template") @db.JsonB
+  createdByUserId    String         @map("created_by_user_id") @db.Uuid
+  createdAt          DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime       @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt          DateTime?      @map("deleted_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "templates_organization_fk")
+  createdBy    User         @relation("TemplateCreator", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "templates_created_by_fk")
+
+  @@map("templates")
+}
+
+model Notification {
+  id                     String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId         String               @map("organization_id") @db.Uuid
+  externalId             String?              @map("external_id") @db.VarChar(190)
+  idempotencyKey         String?              @map("idempotency_key") @db.VarChar(190)
+  status                 NotificationStatus   @default(DRAFT)
+  priority               NotificationPriority @default(NORMAL)
+  title                  String               @db.VarChar(160)
+  body                   String               @db.VarChar(500)
+  imageUrl               String?              @map("image_url") @db.VarChar(2048)
+  clickUrl               String?              @map("click_url") @db.VarChar(2048)
+  iconUrl                String?              @map("icon_url") @db.VarChar(2048)
+  badgeUrl               String?              @map("badge_url") @db.VarChar(2048)
+  category               String?              @db.VarChar(80)
+  locale                 String               @default("tr-TR") @db.VarChar(16)
+  customData             Json                 @default("{}") @map("custom_data") @db.JsonB
+  ttlSeconds             Int                  @default(21600) @map("ttl_seconds")
+  collapseKey            String?              @map("collapse_key") @db.VarChar(128)
+  requireInteraction     Boolean              @default(false) @map("require_interaction")
+  silent                 Boolean              @default(false)
+  mutableContent         Boolean              @default(false) @map("mutable_content")
+  contentAvailable       Boolean              @default(false) @map("content_available")
+  expectedRecipientCount BigInt?              @map("expected_recipient_count") @db.BigInt
+  finalRecipientCount    BigInt?              @map("final_recipient_count") @db.BigInt
+  createdByUserId        String               @map("created_by_user_id") @db.Uuid
+  approvedByUserId       String?              @map("approved_by_user_id") @db.Uuid
+  approvedAt             DateTime?            @map("approved_at") @db.Timestamptz(6)
+  scheduledAt            DateTime?            @map("scheduled_at") @db.Timestamptz(6)
+  queuedAt               DateTime?            @map("queued_at") @db.Timestamptz(6)
+  sendStartedAt          DateTime?            @map("send_started_at") @db.Timestamptz(6)
+  sendCompletedAt        DateTime?            @map("send_completed_at") @db.Timestamptz(6)
+  cancelledAt            DateTime?            @map("cancelled_at") @db.Timestamptz(6)
+  cancellationReason     String?              @map("cancellation_reason") @db.VarChar(500)
+  version                Int                  @default(1)
+  createdAt              DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt              DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization     Organization               @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notifications_organization_fk")
+  createdBy        User                       @relation("NotificationCreator", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notifications_created_by_fk")
+  approvedBy       User?                      @relation("NotificationApprover", fields: [approvedByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notifications_approved_by_fk")
+  localizations    NotificationLocalization[]
+  targets          NotificationTarget[]
+  approvals        NotificationApproval[]
+  jobs             NotificationJob[]
+  deliveryBatches  DeliveryBatch[]
+  segmentSnapshots SegmentSnapshot[]
+  deliveryAttempts DeliveryAttempt[]
+  events           NotificationEvent[]
+  metricsDaily     NotificationMetricsDaily[]
+
+  @@index([organizationId, status, createdAt(sort: Desc)], map: "notifications_org_status_created_idx")
+  @@index([priority, createdAt(sort: Desc)], map: "notifications_priority_created_idx")
+  @@map("notifications")
+}
+
+model NotificationLocalization {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  notificationId String   @map("notification_id") @db.Uuid
+  locale         String   @db.VarChar(16)
+  title          String   @db.VarChar(160)
+  body           String   @db.VarChar(500)
+  imageUrl       String?  @map("image_url") @db.VarChar(2048)
+  clickUrl       String?  @map("click_url") @db.VarChar(2048)
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "notification_localizations_notification_fk")
+
+  @@unique([notificationId, locale], map: "notification_localizations_uq")
+  @@map("notification_localizations")
+}
+
+model NotificationTarget {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  notificationId String        @map("notification_id") @db.Uuid
+  targetType     TargetType    @map("target_type")
+  include        Boolean       @default(true)
+  platform       PlatformType?
+  topicId        String?       @map("topic_id") @db.Uuid
+  segmentId      String?       @map("segment_id") @db.Uuid
+  deviceId       String?       @map("device_id") @db.Uuid
+  externalUserId String?       @map("external_user_id") @db.Uuid
+  value          Json?         @db.JsonB
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  notification Notification  @relation(fields: [notificationId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "notification_targets_notification_fk")
+  topic        Topic?        @relation(fields: [topicId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_targets_topic_fk")
+  segment      Segment?      @relation(fields: [segmentId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_targets_segment_fk")
+  device       Device?       @relation(fields: [deviceId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_targets_device_fk")
+  externalUser ExternalUser? @relation(fields: [externalUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_targets_external_user_fk")
+
+  @@index([notificationId], map: "notification_targets_notification_idx")
+  @@map("notification_targets")
+}
+
+model NotificationApproval {
+  id                String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  notificationId    String         @map("notification_id") @db.Uuid
+  requestedByUserId String         @map("requested_by_user_id") @db.Uuid
+  reviewerUserId    String?        @map("reviewer_user_id") @db.Uuid
+  status            ApprovalStatus @default(PENDING)
+  comment           String?        @db.VarChar(1000)
+  requestedAt       DateTime       @default(now()) @map("requested_at") @db.Timestamptz(6)
+  decidedAt         DateTime?      @map("decided_at") @db.Timestamptz(6)
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "notification_approvals_notification_fk")
+  requestedBy  User         @relation("ApprovalRequester", fields: [requestedByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_approvals_requested_by_fk")
+  reviewer     User?        @relation("ApprovalReviewer", fields: [reviewerUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_approvals_reviewer_fk")
+
+  @@index([notificationId, requestedAt(sort: Desc)], map: "notification_approvals_notification_idx")
+  @@map("notification_approvals")
+}
+
+model NotificationTestRecipient {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId  String   @map("organization_id") @db.Uuid
+  name            String   @db.VarChar(160)
+  deviceId        String   @map("device_id") @db.Uuid
+  createdByUserId String   @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_test_recipients_organization_fk")
+  device       Device       @relation(fields: [deviceId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_test_recipients_device_fk")
+  createdBy    User         @relation("TestRecipientCreator", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_test_recipients_created_by_fk")
+
+  @@unique([organizationId, name, deviceId], map: "notification_test_recipients_uq")
+  @@map("notification_test_recipients")
+}
+
+model NotificationJob {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  notificationId   String    @map("notification_id") @db.Uuid
+  organizationId   String    @map("organization_id") @db.Uuid
+  jobType          String    @map("job_type") @db.VarChar(64)
+  status           JobStatus @default(PENDING)
+  priority         Int       @db.SmallInt
+  scheduledFor     DateTime  @default(now()) @map("scheduled_for") @db.Timestamptz(6)
+  attempts         Int       @default(0)
+  maxAttempts      Int       @default(5) @map("max_attempts")
+  lockedBy         String?   @map("locked_by") @db.VarChar(190)
+  lockedAt         DateTime? @map("locked_at") @db.Timestamptz(6)
+  lastErrorCode    String?   @map("last_error_code") @db.VarChar(120)
+  lastErrorMessage String?   @map("last_error_message") @db.VarChar(2000)
+  completedAt      DateTime? @map("completed_at") @db.Timestamptz(6)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "notification_jobs_notification_fk")
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_jobs_organization_fk")
+
+  @@index([notificationId], map: "notification_jobs_notification_idx")
+  @@map("notification_jobs")
+}
+
+model DeliveryBatch {
+  id               String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  notificationId   String       @map("notification_id") @db.Uuid
+  providerConfigId String       @map("provider_config_id") @db.Uuid
+  platform         PlatformType
+  batchNumber      Int          @map("batch_number")
+  recipientCount   Int          @map("recipient_count")
+  status           JobStatus    @default(PENDING)
+  queueJobId       String?      @map("queue_job_id") @db.VarChar(190)
+  checksum         String       @db.Char(64)
+  attempts         Int          @default(0)
+  startedAt        DateTime?    @map("started_at") @db.Timestamptz(6)
+  completedAt      DateTime?    @map("completed_at") @db.Timestamptz(6)
+  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  notification     Notification      @relation(fields: [notificationId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "delivery_batches_notification_fk")
+  providerConfig   ProviderConfig    @relation(fields: [providerConfigId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "delivery_batches_provider_config_fk")
+  deliveryAttempts DeliveryAttempt[]
+
+  @@unique([notificationId, platform, batchNumber], map: "delivery_batches_notification_number_uq")
+  @@index([status, createdAt], map: "delivery_batches_status_idx")
+  @@index([providerConfigId], map: "delivery_batches_provider_config_idx")
+  @@index([notificationId], map: "delivery_batches_notification_idx")
+  @@map("delivery_batches")
+}
+
+model DeliveryAttempt {
+  id                   String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId       String         @map("organization_id") @db.Uuid
+  notificationId       String         @map("notification_id") @db.Uuid
+  deliveryBatchId      String         @map("delivery_batch_id") @db.Uuid
+  pushSubscriptionId   String         @map("push_subscription_id") @db.Uuid
+  attemptNumber        Int            @map("attempt_number") @db.SmallInt
+  provider             ProviderType
+  status               DeliveryStatus
+  providerMessageId    String?        @map("provider_message_id") @db.VarChar(255)
+  providerErrorCode    String?        @map("provider_error_code") @db.VarChar(160)
+  providerErrorMessage String?        @map("provider_error_message") @db.VarChar(2000)
+  latencyMs            Int?           @map("latency_ms")
+  attemptedAt          DateTime       @default(now()) @map("attempted_at") @db.Timestamptz(6)
+  acceptedAt           DateTime?      @map("accepted_at") @db.Timestamptz(6)
+  deliveredAt          DateTime?      @map("delivered_at") @db.Timestamptz(6)
+  createdAt            DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization     Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "delivery_attempts_organization_fk")
+  notification     Notification     @relation(fields: [notificationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "delivery_attempts_notification_fk")
+  deliveryBatch    DeliveryBatch    @relation(fields: [deliveryBatchId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "delivery_attempts_delivery_batch_fk")
+  pushSubscription PushSubscription @relation(fields: [pushSubscriptionId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "delivery_attempts_push_subscription_fk")
+
+  @@unique([notificationId, pushSubscriptionId, attemptNumber], map: "delivery_attempts_unique_attempt_uq")
+  @@index([notificationId, status], map: "delivery_attempts_notification_status_idx")
+  @@index([pushSubscriptionId, attemptedAt(sort: Desc)], map: "delivery_attempts_subscription_idx")
+  @@index([deliveryBatchId], map: "delivery_attempts_batch_idx")
+  @@index([organizationId, attemptedAt(sort: Desc)], map: "delivery_attempts_organization_attempted_idx")
+  @@map("delivery_attempts")
+}
+
+model NotificationEvent {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId     String    @map("organization_id") @db.Uuid
+  notificationId     String    @map("notification_id") @db.Uuid
+  pushSubscriptionId String?   @map("push_subscription_id") @db.Uuid
+  deviceId           String?   @map("device_id") @db.Uuid
+  externalUserId     String?   @map("external_user_id") @db.Uuid
+  eventType          EventType @map("event_type")
+  eventId            String?   @map("event_id") @db.VarChar(190)
+  occurredAt         DateTime  @map("occurred_at") @db.Timestamptz(6)
+  receivedAt         DateTime  @default(now()) @map("received_at") @db.Timestamptz(6)
+  ipAddress          String?   @map("ip_address") @db.Inet
+  userAgent          String?   @map("user_agent") @db.VarChar(1024)
+  metadata           Json      @default("{}") @db.JsonB
+
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_events_organization_fk")
+  notification     Notification      @relation(fields: [notificationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_events_notification_fk")
+  pushSubscription PushSubscription? @relation(fields: [pushSubscriptionId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_events_push_subscription_fk")
+  device           Device?           @relation(fields: [deviceId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_events_device_fk")
+  externalUser     ExternalUser?     @relation(fields: [externalUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_events_external_user_fk")
+
+  @@index([notificationId, eventType, occurredAt], map: "notification_events_notification_type_idx")
+  @@index([organizationId, occurredAt(sort: Desc)], map: "notification_events_organization_occurred_idx")
+  @@index([metadata], type: Gin, map: "notification_events_metadata_gin")
+  @@map("notification_events")
+}
+
+model NotificationMetricsDaily {
+  organizationId     String       @map("organization_id") @db.Uuid
+  notificationId     String       @map("notification_id") @db.Uuid
+  metricDate         DateTime     @map("metric_date") @db.Date
+  platform           PlatformType
+  targetedCount      BigInt       @default(0) @map("targeted_count") @db.BigInt
+  attemptedCount     BigInt       @default(0) @map("attempted_count") @db.BigInt
+  acceptedCount      BigInt       @default(0) @map("accepted_count") @db.BigInt
+  deliveredCount     BigInt       @default(0) @map("delivered_count") @db.BigInt
+  failedCount        BigInt       @default(0) @map("failed_count") @db.BigInt
+  invalidCount       BigInt       @default(0) @map("invalid_count") @db.BigInt
+  openedCount        BigInt       @default(0) @map("opened_count") @db.BigInt
+  clickedCount       BigInt       @default(0) @map("clicked_count") @db.BigInt
+  uniqueOpenedCount  BigInt       @default(0) @map("unique_opened_count") @db.BigInt
+  uniqueClickedCount BigInt       @default(0) @map("unique_clicked_count") @db.BigInt
+  updatedAt          DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_metrics_daily_organization_fk")
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "notification_metrics_daily_notification_fk")
+
+  @@id([organizationId, notificationId, metricDate, platform], map: "notification_metrics_daily_pkey")
+  @@map("notification_metrics_daily")
+}
+
+model AudienceMetricsDaily {
+  organizationId      String       @map("organization_id") @db.Uuid
+  metricDate          DateTime     @map("metric_date") @db.Date
+  platform            PlatformType
+  activeSubscriptions BigInt       @default(0) @map("active_subscriptions") @db.BigInt
+  newSubscriptions    BigInt       @default(0) @map("new_subscriptions") @db.BigInt
+  unsubscribed        BigInt       @default(0) @db.BigInt
+  invalidated         BigInt       @default(0) @db.BigInt
+  activeDevices30d    BigInt       @default(0) @map("active_devices_30d") @db.BigInt
+  createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "audience_metrics_daily_organization_fk")
+
+  @@id([organizationId, metricDate, platform], map: "audience_metrics_daily_pkey")
+  @@map("audience_metrics_daily")
+}
+
+model WebhookEndpoint {
+  id                      String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId          String    @map("organization_id") @db.Uuid
+  name                    String    @db.VarChar(160)
+  url                     String    @db.VarChar(2048)
+  eventTypes              String[]  @map("event_types")
+  signingSecretCiphertext Bytes     @map("signing_secret_ciphertext") @db.ByteA
+  enabled                 Boolean   @default(true)
+  timeoutMs               Int       @map("timeout_ms")
+  maxAttempts             Int       @map("max_attempts")
+  createdByUserId         String    @map("created_by_user_id") @db.Uuid
+  createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt               DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "webhook_endpoints_organization_fk")
+  createdBy    User              @relation("WebhookEndpointCreator", fields: [createdByUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "webhook_endpoints_created_by_fk")
+  deliveries   WebhookDelivery[]
+
+  @@map("webhook_endpoints")
+}
+
+model WebhookDelivery {
+  id                  String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  webhookEndpointId   String                @map("webhook_endpoint_id") @db.Uuid
+  eventType           String                @map("event_type") @db.VarChar(120)
+  eventId             String                @map("event_id") @db.Uuid
+  status              WebhookDeliveryStatus @default(PENDING)
+  attemptNumber       Int                   @map("attempt_number")
+  requestBody         Json                  @map("request_body") @db.JsonB
+  responseStatus      Int?                  @map("response_status")
+  responseBodyExcerpt String?               @map("response_body_excerpt") @db.VarChar(2000)
+  errorMessage        String?               @map("error_message") @db.VarChar(2000)
+  nextAttemptAt       DateTime?             @map("next_attempt_at") @db.Timestamptz(6)
+  attemptedAt         DateTime?             @map("attempted_at") @db.Timestamptz(6)
+  completedAt         DateTime?             @map("completed_at") @db.Timestamptz(6)
+  createdAt           DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  webhookEndpoint WebhookEndpoint @relation(fields: [webhookEndpointId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "webhook_deliveries_endpoint_fk")
+
+  @@index([webhookEndpointId, createdAt(sort: Desc)], map: "webhook_deliveries_endpoint_idx")
+  @@map("webhook_deliveries")
+}
+
+model OutboxEvent {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  aggregateType  String    @map("aggregate_type") @db.VarChar(120)
+  aggregateId    String    @map("aggregate_id") @db.Uuid
+  eventType      String    @map("event_type") @db.VarChar(120)
+  payload        Json      @db.JsonB
+  occurredAt     DateTime  @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  publishedAt    DateTime? @map("published_at") @db.Timestamptz(6)
+  attempts       Int       @default(0)
+  lastError      String?   @map("last_error") @db.VarChar(2000)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "outbox_events_organization_fk")
+
+  @@index([aggregateType, aggregateId, occurredAt], map: "outbox_events_aggregate_idx")
+  @@map("outbox_events")
+}
+
+model DeadLetterItem {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId   String    @map("organization_id") @db.Uuid
+  sourceQueue      String    @map("source_queue") @db.VarChar(160)
+  jobName          String    @map("job_name") @db.VarChar(160)
+  jobKey           String?   @map("job_key") @db.VarChar(190)
+  payload          Json      @db.JsonB
+  errorCode        String?   @map("error_code") @db.VarChar(160)
+  errorMessage     String    @map("error_message") @db.VarChar(4000)
+  stackTrace       String?   @map("stack_trace") @db.Text
+  attempts         Int
+  failedAt         DateTime  @map("failed_at") @db.Timestamptz(6)
+  resolvedAt       DateTime? @map("resolved_at") @db.Timestamptz(6)
+  resolvedByUserId String?   @map("resolved_by_user_id") @db.Uuid
+  resolutionNote   String?   @map("resolution_note") @db.VarChar(1000)
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "dead_letter_items_organization_fk")
+  resolvedBy   User?        @relation("DeadLetterResolver", fields: [resolvedByUserId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "dead_letter_items_resolved_by_fk")
+
+  @@map("dead_letter_items")
+}
+
+model IdempotencyRecord {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  idempotencyKey String    @map("idempotency_key") @db.VarChar(190)
+  requestMethod  String    @map("request_method") @db.VarChar(16)
+  requestPath    String    @map("request_path") @db.VarChar(500)
+  requestHash    String    @map("request_hash") @db.Char(64)
+  responseStatus Int?      @map("response_status")
+  responseBody   Json?     @map("response_body") @db.JsonB
+  resourceType   String?   @map("resource_type") @db.VarChar(120)
+  resourceId     String?   @map("resource_id") @db.Uuid
+  lockedUntil    DateTime? @map("locked_until") @db.Timestamptz(6)
+  expiresAt      DateTime  @map("expires_at") @db.Timestamptz(6)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "idempotency_records_organization_fk")
+
+  @@unique([organizationId, idempotencyKey, requestMethod, requestPath], map: "idempotency_records_key_uq")
+  @@index([expiresAt], map: "idempotency_records_expiry_idx")
+  @@map("idempotency_records")
+}
+
+model AuditLog {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  actorUserId    String?  @map("actor_user_id") @db.Uuid
+  actorApiKeyId  String?  @map("actor_api_key_id") @db.Uuid
+  actorType      String   @map("actor_type") @db.VarChar(32)
+  action         String   @db.VarChar(160)
+  resourceType   String   @map("resource_type") @db.VarChar(120)
+  resourceId     String?  @map("resource_id") @db.Uuid
+  requestId      String?  @map("request_id") @db.Uuid
+  ipAddress      String?  @map("ip_address") @db.Inet
+  userAgent      String?  @map("user_agent") @db.VarChar(1024)
+  beforeState    Json?    @map("before_state") @db.JsonB
+  afterState     Json?    @map("after_state") @db.JsonB
+  metadata       Json     @default("{}") @db.JsonB
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "audit_logs_organization_fk")
+  actorUser    User?        @relation("AuditActorUser", fields: [actorUserId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "audit_logs_actor_user_fk")
+  actorApiKey  ApiKey?      @relation("AuditActorApiKey", fields: [actorApiKeyId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "audit_logs_actor_api_key_fk")
+
+  @@index([organizationId, createdAt(sort: Desc)], map: "audit_logs_org_created_idx")
+  @@index([resourceType, resourceId, createdAt(sort: Desc)], map: "audit_logs_resource_idx")
+  @@index([organizationId, action, createdAt(sort: Desc)], map: "audit_logs_action_idx")
+  @@map("audit_logs")
+}
+
+model SecurityEvent {
+  id                   String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId       String?   @map("organization_id") @db.Uuid
+  userId               String?   @map("user_id") @db.Uuid
+  eventType            String    @map("event_type") @db.VarChar(160)
+  severity             String    @db.VarChar(16)
+  ipAddress            String?   @map("ip_address") @db.Inet
+  userAgent            String?   @map("user_agent") @db.VarChar(1024)
+  details              Json      @default("{}") @db.JsonB
+  occurredAt           DateTime  @default(now()) @map("occurred_at") @db.Timestamptz(6)
+  acknowledgedAt       DateTime? @map("acknowledged_at") @db.Timestamptz(6)
+  acknowledgedByUserId String?   @map("acknowledged_by_user_id") @db.Uuid
+
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "security_events_organization_fk")
+  user           User?         @relation("SecurityEventUser", fields: [userId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "security_events_user_fk")
+  acknowledgedBy User?         @relation("SecurityEventAcknowledger", fields: [acknowledgedByUserId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "security_events_acknowledged_by_fk")
+
+  @@map("security_events")
+}

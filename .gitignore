@@ -1,0 +1,25 @@
+node_modules/
+.next/
+dist/
+build/
+out/
+coverage/
+.turbo/
+.vitest/
+packages/database/generated/
+.env
+.env.*
+!.env.example
+.env.local
+.env.production
+*.log
+
+# Prisma/local database
+*.db
+*.db-journal
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
