@@ -5,3 +5,4 @@ coverage
 pnpm-lock.yaml
 graphify-out
 apps/admin/next-env.d.ts
+apps/admin/next-env.d.ts
