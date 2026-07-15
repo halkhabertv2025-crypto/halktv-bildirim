@@ -48,6 +48,11 @@ Phase 1 tables and constraints. The additive Phase 2 migration creates provider 
 tables, partial indexes, JSONB GIN indexes, and payload checks. Applied migrations must not be
 edited in production.
 
+The additive Auth Phase 2 migration stores durable `mfa_authenticated_at` assurance on sessions,
+requires canonical SHA-256 recovery-code hashes, rejects empty MFA ciphertext, and permits at most
+one non-revoked TOTP method per user. TOTP plaintext and recovery-code plaintext remain application
+concerns and are never seeded.
+
 The additive Phase 3A migration creates notification authoring, localization, target, approval,
 test-recipient, durable-job, and delivery-batch tables. It uses raw SQL for partial uniqueness,
 target-shape validation, workflow-safe timestamp checks, job/batch bounds, and checksum validation.
@@ -110,6 +115,13 @@ Local rollback uses `prisma migrate reset --force` only against a disposable dev
 Production rollback is forward-only: disable new application writes, deploy a reviewed compensating
 migration that drops Phase 2 objects only after confirming they contain no required data, or restore
 from a verified pre-migration backup. Never edit or automatically reverse an applied migration.
+
+For Auth Phase 2, first deploy application code that no longer reads session MFA assurance. A
+reviewed forward compensating migration may then drop `user_mfa_methods_active_totp_uq`, the new MFA
+and recovery-code checks, the session timestamp check, and finally
+`sessions.mfa_authenticated_at`. Existing encrypted MFA methods and hashed recovery codes should be
+preserved unless their loss is explicitly approved; restore from backup when assurance history must
+be retained.
 
 For Phase 3A, a reviewed compensating migration must first remove the snapshot notification foreign
 key, then drop Phase 3A tables in reverse dependency order before dropping the six Phase 3A enums.
