@@ -524,26 +524,27 @@ describe('Database Phase 2 audience and provider constraints', () => {
       );
     const countPhase3Rows = (): Promise<QueryResult<{ count: string }>> =>
       database.query<{ count: string }>(
-        `SELECT
-          (SELECT count(*) FROM templates)
-          + (SELECT count(*) FROM notifications)
-          + (SELECT count(*) FROM notification_localizations)
-          + (SELECT count(*) FROM notification_targets)
-          + (SELECT count(*) FROM notification_approvals)
-          + (SELECT count(*) FROM notification_test_recipients)
-          + (SELECT count(*) FROM notification_jobs)
-          + (SELECT count(*) FROM delivery_batches)
-          + (SELECT count(*) FROM delivery_attempts)
-          + (SELECT count(*) FROM notification_events)
-          + (SELECT count(*) FROM notification_metrics_daily)
-          + (SELECT count(*) FROM audience_metrics_daily)
-          + (SELECT count(*) FROM webhook_endpoints)
-          + (SELECT count(*) FROM webhook_deliveries)
-          + (SELECT count(*) FROM outbox_events)
-          + (SELECT count(*) FROM dead_letter_items)
-          + (SELECT count(*) FROM idempotency_records)
-          + (SELECT count(*) FROM audit_logs)
-          + (SELECT count(*) FROM security_events) AS count`,
+        `WITH dev_org AS (SELECT id FROM organizations WHERE slug='pulse-development')
+         SELECT
+          (SELECT count(*) FROM templates WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM notifications WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM notification_localizations l JOIN notifications n ON n.id=l.notification_id WHERE n.organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM notification_targets t JOIN notifications n ON n.id=t.notification_id WHERE n.organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM notification_approvals a JOIN notifications n ON n.id=a.notification_id WHERE n.organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM notification_test_recipients WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM notification_jobs WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM delivery_batches b JOIN notifications n ON n.id=b.notification_id WHERE n.organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM delivery_attempts WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM notification_events WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM notification_metrics_daily WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM audience_metrics_daily WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM webhook_endpoints WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM webhook_deliveries d JOIN webhook_endpoints e ON e.id=d.webhook_endpoint_id WHERE e.organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM outbox_events WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM dead_letter_items WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM idempotency_records WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM audit_logs WHERE organization_id=(SELECT id FROM dev_org))
+          + (SELECT count(*) FROM security_events WHERE organization_id=(SELECT id FROM dev_org)) AS count`,
       );
 
     const before = await countDefaultTopics();

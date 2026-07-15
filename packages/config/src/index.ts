@@ -9,6 +9,20 @@ const environmentSchema = z
     DATABASE_URL: z.url().startsWith('postgresql://'),
     REDIS_URL: z.url().startsWith('redis://'),
     PUSH_PROVIDER_MODE: z.literal('mock').default('mock'),
+    ALLOW_PRODUCTION_MOCK_PROVIDER: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((value) => value === 'true'),
+    NOTIFICATION_RESOLVE_CONCURRENCY: positiveInteger(4, 100),
+    NOTIFICATION_DELIVERY_CONCURRENCY: positiveInteger(8, 500),
+    NOTIFICATION_MAX_ATTEMPTS: positiveInteger(5, 20),
+    NOTIFICATION_BATCH_SIZE: positiveInteger(500, 500),
+    NOTIFICATION_SCHEDULER_INTERVAL_MS: positiveInteger(60_000, 300_000),
+    NOTIFICATION_RECIPIENT_VARIANCE_PERCENT: z.coerce.number().min(0).max(100).default(2),
+    NOTIFICATION_RECIPIENT_VARIANCE_ABSOLUTE: positiveInteger(1000, 1_000_000),
+    PROVIDER_CIRCUIT_FAILURE_PERCENT: z.coerce.number().min(1).max(100).default(50),
+    PROVIDER_CIRCUIT_MIN_SAMPLES: positiveInteger(100, 10_000),
+    PROVIDER_CIRCUIT_CONSECUTIVE_FAILURES: positiveInteger(20, 1000),
     JWT_ISSUER: z.string().min(1),
     JWT_AUDIENCE: z.string().min(1),
     JWT_KEY_ID: z.string().min(1),
@@ -80,6 +94,13 @@ const environmentSchema = z
         code: 'custom',
         message: 'AUTH_SECURE_COOKIE must be true in production.',
         path: ['AUTH_SECURE_COOKIE'],
+      });
+    }
+    if (config.NODE_ENV === 'production' && !config.ALLOW_PRODUCTION_MOCK_PROVIDER) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Mock push providers are disabled in production unless explicitly allowed.',
+        path: ['ALLOW_PRODUCTION_MOCK_PROVIDER'],
       });
     }
   });

@@ -36,6 +36,7 @@ export class AuthModule {
   public static register(config: AuthConfig): DynamicModule {
     return {
       module: AuthModule,
+      global: true,
       controllers: [
         AuthController,
         MfaController,
@@ -81,6 +82,9 @@ export class AuthModule {
         MfaService,
         StepUpService,
         ApiKeyService,
+        PermissionService,
+        AuditService,
+        RateLimitService,
       ],
     };
   }

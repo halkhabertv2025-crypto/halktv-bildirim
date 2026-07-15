@@ -11,9 +11,13 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@pulse/shared": "workspace:*"
+    "@pulse/shared": "workspace:*",
+    "bullmq": "^5.66.4",
+    "dotenv": "^17.4.2",
+    "pg": "^8.22.0"
   },
   "devDependencies": {
+    "@types/pg": "^8.20.0",
     "tsx": "^4.21.0"
   }
 }

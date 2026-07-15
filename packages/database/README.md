@@ -143,3 +143,14 @@ rollback. Export all required historical records, drop the `audit_logs_immutable
 forward compensating migration only when the data is confirmed disposable and no later migration
 depends on it. Otherwise restore a verified pre-Phase-3B2 backup; never edit or reverse the applied
 migration in place.
+
+## Notification engine ownership
+
+Notification state, durable jobs, delivery batches, attempts, idempotency records, audit rows and
+outbox events remain authoritative in PostgreSQL. Redis/BullMQ transports identifier-only work
+references and can be rebuilt from unpublished outbox events. Provider credentials, raw mobile
+tokens and Web Push endpoint keys are never copied into queue payloads.
+
+Notification Engine Phase 1 uses deterministic mock FCM and Web Push adapters. Production startup
+rejects mock mode unless `ALLOW_PRODUCTION_MOCK_PROVIDER=true` is deliberately set for an isolated
+safe environment.

@@ -17,6 +17,7 @@ export function createAuthTestConfig(overrides: Record<string, string> = {}): Ap
     DATABASE_URL: process.env.DATABASE_URL,
     REDIS_URL: process.env.REDIS_URL ?? 'redis://127.0.0.1:6379',
     PUSH_PROVIDER_MODE: 'mock',
+    ALLOW_PRODUCTION_MOCK_PROVIDER: 'true',
     JWT_ISSUER: 'https://auth-test.example.test',
     JWT_AUDIENCE: 'pulse-auth-test',
     JWT_KEY_ID: `test-${randomUUID()}`,

@@ -1,0 +1,911 @@
+import { createHash } from 'node:crypto';
+import { Queue, Worker, type Job } from 'bullmq';
+import {
+  CircuitBreaker,
+  MockPushProvider,
+  NOTIFICATION_PRIORITY,
+  NOTIFICATION_QUEUES,
+  retryDelayMs,
+  type NotificationQueue,
+  type PushProvider,
+} from '@pulse/shared';
+import { Pool } from 'pg';
+
+export interface EngineConfig {
+  readonly databaseUrl: string;
+  readonly redisUrl: string;
+  readonly batchSize: number;
+  readonly maxAttempts: number;
+  readonly resolveConcurrency: number;
+  readonly deliveryConcurrency: number;
+}
+
+function redisConnection(url: string) {
+  const parsed = new URL(url);
+  return {
+    host: parsed.hostname,
+    port: Number(parsed.port || 6379),
+    password: parsed.password || undefined,
+  };
+}
+
+export class QueueRegistry {
+  private readonly queues = new Map<NotificationQueue, Queue>();
+  public constructor(redisUrl: string) {
+    const connection = redisConnection(redisUrl);
+    for (const name of NOTIFICATION_QUEUES) this.queues.set(name, new Queue(name, { connection }));
+  }
+  public get(name: NotificationQueue): Queue {
+    const queue = this.queues.get(name);
+    if (!queue) throw new Error(`Unknown queue: ${name}`);
+    return queue;
+  }
+  public async close(): Promise<void> {
+    await Promise.all([...this.queues.values()].map((queue) => queue.close()));
+  }
+}
+
+export class OutboxPublisher {
+  public constructor(
+    private readonly pool: Pool,
+    private readonly queues: QueueRegistry,
+  ) {}
+  public async publish(limit = 100): Promise<number> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const events = await client.query<{
+        id: string;
+        event_type: string;
+        aggregate_id: string;
+        payload: Record<string, unknown>;
+      }>(
+        `SELECT id,event_type,aggregate_id,payload FROM outbox_events
+          WHERE published_at IS NULL ORDER BY occurred_at FOR UPDATE SKIP LOCKED LIMIT $1`,
+        [limit],
+      );
+      for (const event of events.rows) {
+        const queueName = this.queueFor(event.event_type, event.payload);
+        if (queueName) {
+          const data = Object.fromEntries(
+            ['notificationId', 'batchId', 'deadLetterId']
+              .filter((key) => typeof event.payload[key] === 'string')
+              .map((key) => [key, event.payload[key]]),
+          );
+          await this.queues.get(queueName).add(
+            event.event_type,
+            { ...data, outboxEventId: event.id },
+            {
+              jobId: `outbox-${event.id}`,
+              delay: typeof event.payload.delayMs === 'number' ? event.payload.delayMs : 0,
+              removeOnComplete: 1000,
+              removeOnFail: false,
+            },
+          );
+        }
+        await client.query(
+          `UPDATE outbox_events SET published_at=now(),attempts=attempts+1,last_error=NULL WHERE id=$1`,
+          [event.id],
+        );
+      }
+      await client.query('COMMIT');
+      return events.rowCount ?? 0;
+    } catch (error: unknown) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  private queueFor(
+    eventType: string,
+    payload: Readonly<Record<string, unknown>>,
+  ): NotificationQueue | null {
+    if (eventType === 'notification.queued') return 'notification.resolve';
+    if (eventType === 'notification.test_send_requested') return 'notification.resolve';
+    if (eventType === 'notification.finalize_requested') return 'notification.finalize';
+    if (eventType === 'notification.metrics_requested') return 'notification.metrics';
+    if (eventType === 'delivery.batch.ready' || eventType === 'delivery.batch.retry')
+      return payload.platform === 'web'
+        ? 'notification.deliver.webpush'
+        : 'notification.deliver.fcm';
+    if (eventType === 'notification.cancelled') return 'notification.finalize';
+    if (eventType.startsWith('webhook.')) return 'webhook.deliver';
+    return null;
+  }
+}
+
+export class Scheduler {
+  public constructor(private readonly pool: Pool) {}
+  public async enqueueDue(limit = 100): Promise<number> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const due = await client.query<{
+        id: string;
+        organization_id: string;
+        priority: keyof typeof NOTIFICATION_PRIORITY;
+      }>(
+        `SELECT id,organization_id,priority FROM notifications WHERE status='scheduled' AND scheduled_at<=now() ORDER BY scheduled_at FOR UPDATE SKIP LOCKED LIMIT $1`,
+        [limit],
+      );
+      for (const row of due.rows) {
+        await client.query(
+          `UPDATE notifications SET status='queued',queued_at=now(),version=version+1,updated_at=now() WHERE id=$1`,
+          [row.id],
+        );
+        await client.query(
+          `UPDATE notification_jobs SET status='completed',completed_at=now(),updated_at=now() WHERE notification_id=$1 AND job_type='schedule' AND status IN ('pending','queued')`,
+          [row.id],
+        );
+        await client.query(
+          `INSERT INTO notification_jobs(notification_id,organization_id,job_type,status,priority,scheduled_for,max_attempts) VALUES($1,$2,'resolve','pending',$3,now(),5) ON CONFLICT DO NOTHING`,
+          [row.id, row.organization_id, NOTIFICATION_PRIORITY[row.priority]],
+        );
+        await client.query(
+          `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload) VALUES($1,'notification',$2,'notification.queued',$3::jsonb)`,
+          [
+            row.organization_id,
+            row.id,
+            JSON.stringify({ notificationId: row.id, source: 'scheduler' }),
+          ],
+        );
+        await client.query(
+          `INSERT INTO audit_logs(organization_id,actor_type,action,resource_type,resource_id,metadata)
+           VALUES($1,'system','notification.queued','notification',$2,$3::jsonb)`,
+          [row.organization_id, row.id, JSON.stringify({ source: 'scheduler' })],
+        );
+      }
+      await client.query('COMMIT');
+      return due.rowCount ?? 0;
+    } catch (error: unknown) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+export class AudienceResolver {
+  public constructor(
+    private readonly pool: Pool,
+    private readonly batchSize = 500,
+  ) {}
+  public async resolve(notificationId: string): Promise<number> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const notification = await client.query<{
+        organization_id: string;
+        priority: keyof typeof NOTIFICATION_PRIORITY;
+        status: string;
+      }>(`SELECT organization_id,priority,status FROM notifications WHERE id=$1 FOR UPDATE`, [
+        notificationId,
+      ]);
+      const item = notification.rows[0];
+      if (!item || !['queued', 'sending'].includes(item.status)) {
+        await client.query('ROLLBACK');
+        return 0;
+      }
+      await client.query(
+        `UPDATE notifications SET status='sending',send_started_at=COALESCE(send_started_at,now()),updated_at=now() WHERE id=$1`,
+        [notificationId],
+      );
+      await client.query(
+        `INSERT INTO audit_logs(organization_id,actor_type,action,resource_type,resource_id,metadata)
+         VALUES($1,'system','notification.sending','notification',$2,'{}'::jsonb)`,
+        [item.organization_id, notificationId],
+      );
+      await client.query(
+        `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload)
+         VALUES($1,'notification',$2,'notification.sending',$3::jsonb)`,
+        [item.organization_id, notificationId, JSON.stringify({ notificationId })],
+      );
+      let cursor = '00000000-0000-0000-0000-000000000000';
+      let recipientCount = 0;
+      const batchNumbers: Record<'web' | 'android' | 'ios', number> = {
+        web: 0,
+        android: 0,
+        ios: 0,
+      };
+      for (;;) {
+        const page = await client.query<{
+          id: string;
+          platform: 'web' | 'android' | 'ios';
+          provider_config_id: string;
+        }>(this.audienceSql(), [item.organization_id, notificationId, cursor, this.batchSize]);
+        if (page.rows.length === 0) break;
+        const lastRecipient = page.rows.at(-1);
+        if (!lastRecipient) break;
+        cursor = lastRecipient.id;
+        recipientCount += page.rows.length;
+        const groups = new Map<string, typeof page.rows>();
+        for (const recipient of page.rows) {
+          const key = `${recipient.platform}:${recipient.provider_config_id}`;
+          const group = groups.get(key) ?? [];
+          group.push(recipient);
+          groups.set(key, group);
+        }
+        for (const rows of groups.values()) {
+          const firstRecipient = rows[0];
+          if (!firstRecipient) continue;
+          const platform = firstRecipient.platform;
+          batchNumbers[platform] += 1;
+          const batchNumber = batchNumbers[platform];
+          const checksum = createHash('sha256')
+            .update(
+              `${notificationId}:${rows
+                .map((row) => row.id)
+                .sort()
+                .join(',')}:1`,
+            )
+            .digest('hex');
+          const batch = await client.query<{ id: string }>(
+            `INSERT INTO delivery_batches(notification_id,provider_config_id,platform,batch_number,recipient_count,status,checksum) VALUES($1,$2,$3,$4,$5,'pending',$6) ON CONFLICT(notification_id,platform,batch_number) DO UPDATE SET checksum=EXCLUDED.checksum WHERE delivery_batches.status IN ('failed','cancelled') RETURNING id`,
+            [
+              notificationId,
+              firstRecipient.provider_config_id,
+              platform,
+              batchNumber,
+              rows.length,
+              checksum,
+            ],
+          );
+          const batchRow = batch.rows[0];
+          if (batchRow) {
+            const queueJobId = `batch-${batchRow.id}`;
+            await client.query(
+              `UPDATE delivery_batches SET queue_job_id=$2,status='queued',updated_at=now() WHERE id=$1`,
+              [batchRow.id, queueJobId],
+            );
+            await client.query(
+              `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload)
+             VALUES($1,'delivery_batch',$2,'delivery.batch.ready',$3::jsonb)`,
+              [
+                item.organization_id,
+                batchRow.id,
+                JSON.stringify({ batchId: batchRow.id, notificationId, platform }),
+              ],
+            );
+          }
+        }
+      }
+      await client.query(
+        `UPDATE notifications SET final_recipient_count=$2,updated_at=now() WHERE id=$1`,
+        [notificationId, recipientCount],
+      );
+      await client.query(
+        `UPDATE notification_jobs SET status='completed',completed_at=now(),updated_at=now() WHERE notification_id=$1 AND job_type='resolve' AND status IN ('pending','queued','processing')`,
+        [notificationId],
+      );
+      if (recipientCount === 0)
+        await client.query(
+          `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload)
+           VALUES($1,'notification',$2,'notification.finalize_requested',$3::jsonb)`,
+          [item.organization_id, notificationId, JSON.stringify({ notificationId })],
+        );
+      await client.query('COMMIT');
+      return recipientCount;
+    } catch (error: unknown) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  private audienceSql() {
+    return `SELECT DISTINCT ON (ps.id) ps.id,ps.platform,ps.provider_config_id
+      FROM push_subscriptions ps
+      JOIN devices d ON d.id=ps.device_id
+      JOIN provider_configs pc ON pc.id=ps.provider_config_id
+     WHERE ps.organization_id=$1 AND ps.id>$3::uuid AND ps.status='active'
+       AND ps.deleted_at IS NULL AND (ps.expires_at IS NULL OR ps.expires_at>now())
+       AND d.deleted_at IS NULL AND pc.enabled AND pc.deleted_at IS NULL
+       AND pc.environment=d.environment
+       AND EXISTS(
+         SELECT 1 FROM notification_targets nt
+          WHERE nt.notification_id=$2 AND nt.include AND (
+            nt.target_type='all' OR nt.platform=ps.platform OR nt.device_id=d.id
+            OR nt.external_user_id=d.external_user_id
+            OR (nt.topic_id IS NOT NULL AND EXISTS(
+              SELECT 1 FROM device_topics dt
+               WHERE dt.device_id=d.id AND dt.topic_id=nt.topic_id AND dt.unsubscribed_at IS NULL))
+            OR (nt.target_type='test_group' AND EXISTS(
+              SELECT 1 FROM notification_test_recipients tr
+               WHERE tr.organization_id=$1 AND tr.device_id=d.id AND tr.name=nt.value->>'name'))
+            OR (nt.segment_id IS NOT NULL AND EXISTS(
+              SELECT 1 FROM segments s
+               WHERE s.id=nt.segment_id AND s.organization_id=$1 AND s.deleted_at IS NULL
+                 AND s.rule_tree->>'version'='1' AND s.rule_tree->>'operator'='and'
+                 AND NOT EXISTS(
+                   SELECT 1 FROM jsonb_array_elements(s.rule_tree->'rules') rule
+                    WHERE NOT CASE
+                      WHEN rule->>'field'='platform' AND rule->>'operator'='in'
+                        THEN (rule->'value') ? ps.platform::text
+                      WHEN rule->>'field'='last_seen_at' AND rule->>'operator'='gte'
+                        THEN d.last_seen_at >= now() - make_interval(days => substring(rule->>'value' from '^P([0-9]+)D$')::int)
+                      WHEN rule->>'field'='topic' AND rule->>'operator'='contains'
+                        THEN EXISTS(
+                          SELECT 1 FROM device_topics dt JOIN topics t ON t.id=dt.topic_id
+                           WHERE dt.device_id=d.id AND dt.unsubscribed_at IS NULL
+                             AND t.organization_id=$1 AND t.deleted_at IS NULL AND t.slug=rule->>'value')
+                      ELSE false END)))
+          ))
+       AND NOT EXISTS(
+         SELECT 1 FROM notification_targets nx
+          WHERE nx.notification_id=$2 AND NOT nx.include AND (
+            nx.platform=ps.platform OR nx.device_id=d.id OR nx.external_user_id=d.external_user_id
+            OR (nx.topic_id IS NOT NULL AND EXISTS(
+              SELECT 1 FROM device_topics dx
+               WHERE dx.device_id=d.id AND dx.topic_id=nx.topic_id AND dx.unsubscribed_at IS NULL))
+            OR (nx.target_type='test_group' AND EXISTS(
+              SELECT 1 FROM notification_test_recipients tx
+               WHERE tx.organization_id=$1 AND tx.device_id=d.id AND tx.name=nx.value->>'name'))
+            OR (nx.segment_id IS NOT NULL AND EXISTS(
+              SELECT 1 FROM segments sx
+               WHERE sx.id=nx.segment_id AND sx.organization_id=$1 AND sx.deleted_at IS NULL
+                 AND sx.rule_tree->>'version'='1' AND sx.rule_tree->>'operator'='and'
+                 AND NOT EXISTS(
+                   SELECT 1 FROM jsonb_array_elements(sx.rule_tree->'rules') rule
+                    WHERE NOT CASE
+                      WHEN rule->>'field'='platform' AND rule->>'operator'='in'
+                        THEN (rule->'value') ? ps.platform::text
+                      WHEN rule->>'field'='last_seen_at' AND rule->>'operator'='gte'
+                        THEN d.last_seen_at >= now() - make_interval(days => substring(rule->>'value' from '^P([0-9]+)D$')::int)
+                      WHEN rule->>'field'='topic' AND rule->>'operator'='contains'
+                        THEN EXISTS(
+                          SELECT 1 FROM device_topics ds JOIN topics ts ON ts.id=ds.topic_id
+                           WHERE ds.device_id=d.id AND ds.unsubscribed_at IS NULL
+                             AND ts.organization_id=$1 AND ts.deleted_at IS NULL AND ts.slug=rule->>'value')
+                      ELSE false END))))
+          ))
+     ORDER BY ps.id LIMIT $4`;
+  }
+}
+
+export class DeliveryProcessor {
+  private readonly circuits = { fcm: new CircuitBreaker(), web_push: new CircuitBreaker() };
+  public constructor(
+    private readonly pool: Pool,
+    private readonly providers: Readonly<Record<'fcm' | 'web_push', PushProvider>>,
+    private readonly maxAttempts = 5,
+  ) {}
+  public async deliver(batchId: string): Promise<void> {
+    const batchResult = await this.pool.query<{
+      notification_id: string;
+      provider_config_id: string;
+      platform: 'web' | 'android' | 'ios';
+      status: string;
+      batch_number: number;
+      checksum: string;
+    }>(
+      `SELECT notification_id,provider_config_id,platform,status,batch_number,checksum FROM delivery_batches WHERE id=$1`,
+      [batchId],
+    );
+    const batch = batchResult.rows[0];
+    if (!batch || ['completed', 'cancelled'].includes(batch.status)) return;
+    const notification = await this.pool.query<{
+      organization_id: string;
+      title: string;
+      body: string;
+      ttl_seconds: number;
+      status: string;
+      queued_at: Date | null;
+    }>(
+      `SELECT organization_id,title,body,ttl_seconds,status,queued_at FROM notifications WHERE id=$1`,
+      [batch.notification_id],
+    );
+    const note = notification.rows[0];
+    if (!note || note.status === 'cancelled') {
+      await this.pool.query(
+        `UPDATE delivery_batches SET status='cancelled',completed_at=now(),updated_at=now() WHERE id=$1`,
+        [batchId],
+      );
+      return;
+    }
+    const providerKind = batch.platform === 'web' ? 'web_push' : 'fcm';
+    if (this.circuits[providerKind].isOpen()) throw new Error(`Circuit open for ${providerKind}`);
+    const recipients = await this.loadBatchRecipients(
+      note.organization_id,
+      batch.notification_id,
+      batch.provider_config_id,
+      batch.platform,
+      batch.checksum,
+    );
+    if (note.queued_at && note.queued_at.getTime() + note.ttl_seconds * 1000 <= Date.now()) {
+      for (const recipient of recipients) {
+        const attempts = await this.pool.query<{ next: string }>(
+          `SELECT (COALESCE(max(attempt_number),0)+1)::text AS next FROM delivery_attempts
+            WHERE notification_id=$1 AND push_subscription_id=$2`,
+          [batch.notification_id, recipient.id],
+        );
+        await this.pool.query(
+          `INSERT INTO delivery_attempts
+            (organization_id,notification_id,delivery_batch_id,push_subscription_id,
+             attempt_number,provider,status,provider_error_code,attempted_at)
+           VALUES($1,$2,$3,$4,$5,$6,'expired','TTL_EXPIRED',now())`,
+          [
+            note.organization_id,
+            batch.notification_id,
+            batchId,
+            recipient.id,
+            Number(attempts.rows[0]?.next ?? 1),
+            providerKind,
+          ],
+        );
+      }
+      await this.pool.query(
+        `UPDATE delivery_batches SET status='completed',completed_at=now(),updated_at=now() WHERE id=$1`,
+        [batchId],
+      );
+      await this.pool.query(
+        `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload)
+         VALUES($1,'notification',$2,'notification.finalize_requested',$3::jsonb)`,
+        [
+          note.organization_id,
+          batch.notification_id,
+          JSON.stringify({ notificationId: batch.notification_id }),
+        ],
+      );
+      return;
+    }
+    await this.pool.query(
+      `UPDATE delivery_batches SET status='processing',attempts=attempts+1,started_at=COALESCE(started_at,now()),updated_at=now() WHERE id=$1`,
+      [batchId],
+    );
+    const result = await this.providers[providerKind].sendBatch({
+      notificationId: batch.notification_id,
+      message: { title: note.title, body: note.body, ttlSeconds: note.ttl_seconds },
+      recipients: recipients.map((row) => ({
+        subscriptionId: row.id,
+        scenario: this.scenario(row.token_fingerprint ?? row.endpoint_fingerprint),
+      })),
+    });
+    let retry = false;
+    let retryAfterMs: number | undefined;
+    for (const delivery of result.results) {
+      const attempts = await this.pool.query<{ next: string }>(
+        `SELECT (COALESCE(max(attempt_number),0)+1)::text AS next FROM delivery_attempts WHERE notification_id=$1 AND push_subscription_id=$2`,
+        [batch.notification_id, delivery.subscriptionId],
+      );
+      const number = Number(attempts.rows[0]?.next ?? 1);
+      await this.pool.query(
+        `INSERT INTO delivery_attempts(organization_id,notification_id,delivery_batch_id,push_subscription_id,attempt_number,provider,status,provider_error_code,attempted_at,accepted_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now(),$9)`,
+        [
+          note.organization_id,
+          batch.notification_id,
+          batchId,
+          delivery.subscriptionId,
+          number,
+          providerKind,
+          delivery.status,
+          delivery.code,
+          delivery.status === 'accepted' ? new Date() : null,
+        ],
+      );
+      if (delivery.status === 'invalid_token')
+        await this.pool.query(
+          `UPDATE push_subscriptions SET status='invalid',invalid_reason=$2,last_failure_at=now(),failure_count=failure_count+1,updated_at=now() WHERE id=$1`,
+          [delivery.subscriptionId, delivery.code],
+        );
+      else if (delivery.status === 'accepted')
+        await this.pool.query(
+          `UPDATE push_subscriptions SET last_success_at=now(),failure_count=0,updated_at=now() WHERE id=$1`,
+          [delivery.subscriptionId],
+        );
+      else
+        await this.pool.query(
+          `UPDATE push_subscriptions SET last_failure_at=now(),failure_count=failure_count+1,updated_at=now() WHERE id=$1`,
+          [delivery.subscriptionId],
+        );
+      this.circuits[providerKind].record(
+        delivery.status === 'accepted' || delivery.status === 'invalid_token',
+      );
+      retry ||= delivery.retryable && number < this.maxAttempts;
+      if (delivery.retryAfterMs !== undefined)
+        retryAfterMs = Math.max(retryAfterMs ?? 0, delivery.retryAfterMs);
+    }
+    if (retry) {
+      await this.pool.query(
+        `UPDATE delivery_batches SET status='queued',updated_at=now() WHERE id=$1`,
+        [batchId],
+      );
+      const attempt =
+        (
+          await this.pool.query<{ attempts: number }>(
+            'SELECT attempts FROM delivery_batches WHERE id=$1',
+            [batchId],
+          )
+        ).rows[0]?.attempts ?? 1;
+      await this.pool.query(
+        `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload)
+         VALUES($1,'delivery_batch',$2,'delivery.batch.retry',$3::jsonb)`,
+        [
+          note.organization_id,
+          batchId,
+          JSON.stringify({
+            batchId,
+            notificationId: batch.notification_id,
+            platform: batch.platform,
+            delayMs: retryDelayMs(attempt, retryAfterMs),
+          }),
+        ],
+      );
+    } else {
+      await this.pool.query(
+        `UPDATE delivery_batches SET status='completed',completed_at=now(),updated_at=now() WHERE id=$1`,
+        [batchId],
+      );
+      await this.pool.query(
+        `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload)
+         VALUES($1,'notification',$2,'notification.finalize_requested',$3::jsonb)`,
+        [
+          note.organization_id,
+          batch.notification_id,
+          JSON.stringify({ notificationId: batch.notification_id }),
+        ],
+      );
+    }
+  }
+  private scenario(fingerprint: string | null) {
+    if (!fingerprint) return 'success' as const;
+    for (const scenario of [
+      'invalid_token',
+      'throttled',
+      'timeout',
+      'unavailable',
+      'permanent_payload_error',
+    ] as const) {
+      if (
+        fingerprint.startsWith(
+          createHash('sha256').update(`mock:${scenario}`).digest('hex').slice(0, 8),
+        )
+      )
+        return scenario;
+    }
+    return 'success' as const;
+  }
+
+  private async loadBatchRecipients(
+    organizationId: string,
+    notificationId: string,
+    providerConfigId: string,
+    platform: 'web' | 'android' | 'ios',
+    checksum: string,
+  ) {
+    let cursor = '00000000-0000-0000-0000-000000000000';
+    for (;;) {
+      const page = await this.pool.query<{
+        id: string;
+        token_fingerprint: string | null;
+        endpoint_fingerprint: string | null;
+      }>(
+        `SELECT id,token_fingerprint,endpoint_fingerprint FROM push_subscriptions
+          WHERE organization_id=$1 AND provider_config_id=$2 AND platform=$3 AND status='active'
+            AND deleted_at IS NULL AND id>$4::uuid ORDER BY id LIMIT 500`,
+        [organizationId, providerConfigId, platform, cursor],
+      );
+      if (page.rows.length === 0) return [];
+      const candidate = createHash('sha256')
+        .update(
+          `${notificationId}:${page.rows
+            .map((row) => row.id)
+            .sort()
+            .join(',')}:1`,
+        )
+        .digest('hex');
+      if (candidate === checksum) return page.rows;
+      const lastRecipient = page.rows.at(-1);
+      if (!lastRecipient) return [];
+      cursor = lastRecipient.id;
+    }
+  }
+}
+
+export class TestSendProcessor {
+  public constructor(
+    private readonly pool: Pool,
+    private readonly providers: Readonly<Record<'fcm' | 'web_push', PushProvider>>,
+  ) {}
+
+  public async send(outboxEventId: string): Promise<number> {
+    const event = await this.pool.query<{
+      organization_id: string;
+      aggregate_id: string;
+      payload: Record<string, unknown>;
+    }>(
+      `SELECT organization_id,aggregate_id,payload FROM outbox_events
+        WHERE id=$1 AND event_type='notification.test_send_requested'`,
+      [outboxEventId],
+    );
+    const item = event.rows[0];
+    if (!item) return 0;
+    const rawDeviceIds = item.payload.deviceIds;
+    if (!Array.isArray(rawDeviceIds)) return 0;
+    const deviceIds = rawDeviceIds.filter((value): value is string => typeof value === 'string');
+    const notification = await this.pool.query<{
+      title: string;
+      body: string;
+      ttl_seconds: number;
+    }>('SELECT title,body,ttl_seconds FROM notifications WHERE id=$1', [item.aggregate_id]);
+    const content = notification.rows[0];
+    if (!content) return 0;
+    const subscriptions = await this.pool.query<{
+      id: string;
+      platform: 'web' | 'android' | 'ios';
+    }>(
+      `SELECT ps.id,ps.platform FROM push_subscriptions ps
+        JOIN devices d ON d.id=ps.device_id JOIN provider_configs pc ON pc.id=ps.provider_config_id
+       WHERE ps.organization_id=$1 AND d.id=ANY($2::uuid[]) AND ps.status='active'
+         AND ps.deleted_at IS NULL AND d.deleted_at IS NULL AND pc.enabled AND pc.deleted_at IS NULL`,
+      [item.organization_id, deviceIds],
+    );
+    for (const provider of ['fcm', 'web_push'] as const) {
+      const recipients = subscriptions.rows
+        .filter((row) =>
+          provider === 'web_push' ? row.platform === 'web' : row.platform !== 'web',
+        )
+        .map((row) => ({ subscriptionId: row.id }));
+      if (recipients.length === 0) continue;
+      await this.providers[provider].sendBatch({
+        notificationId: item.aggregate_id,
+        message: { title: content.title, body: content.body, ttlSeconds: content.ttl_seconds },
+        recipients,
+      });
+    }
+    await this.pool.query(
+      `INSERT INTO audit_logs(organization_id,actor_type,action,resource_type,resource_id,metadata)
+       VALUES($1,'system','notification.test_send_completed','notification',$2,$3::jsonb)`,
+      [
+        item.organization_id,
+        item.aggregate_id,
+        JSON.stringify({
+          recipientCount: subscriptions.rows.length,
+          mock: true,
+          excludedFromMetrics: true,
+        }),
+      ],
+    );
+    return subscriptions.rows.length;
+  }
+}
+
+export class Finalizer {
+  public constructor(private readonly pool: Pool) {}
+  public async finalize(notificationId: string): Promise<string> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const locked = await client.query<{ organization_id: string; status: string }>(
+        'SELECT organization_id,status FROM notifications WHERE id=$1 FOR UPDATE',
+        [notificationId],
+      );
+      const notification = locked.rows[0];
+      if (notification?.status !== 'sending') {
+        await client.query('ROLLBACK');
+        return notification?.status ?? 'missing';
+      }
+      const pending = await client.query<{ count: string }>(
+        `SELECT count(*)::text AS count FROM delivery_batches WHERE notification_id=$1 AND status IN ('pending','queued','processing')`,
+        [notificationId],
+      );
+      if (Number(pending.rows[0]?.count ?? 0) > 0) {
+        await client.query('ROLLBACK');
+        return 'sending';
+      }
+      const counts = await client.query<{ total: string; success: string; failed: string }>(
+        `SELECT count(*)::text total,count(*) FILTER(WHERE status='accepted')::text success,
+              count(*) FILTER(WHERE status IN ('failed','invalid_token','throttled','unknown','expired'))::text failed
+         FROM (SELECT DISTINCT ON (push_subscription_id) push_subscription_id,status
+                 FROM delivery_attempts WHERE notification_id=$1
+                ORDER BY push_subscription_id,attempt_number DESC) latest`,
+        [notificationId],
+      );
+      const row = counts.rows[0] ?? { total: '0', success: '0', failed: '0' };
+      const total = Number(row.total);
+      const success = Number(row.success);
+      const failed = Number(row.failed);
+      const status =
+        success > 0 && failed > 0
+          ? 'partially_failed'
+          : success > 0 || total === 0
+            ? 'completed'
+            : 'failed';
+      await client.query(
+        `UPDATE notifications SET status=$2,send_completed_at=now(),updated_at=now() WHERE id=$1 AND status='sending'`,
+        [notificationId, status],
+      );
+      await client.query(
+        `INSERT INTO audit_logs(organization_id,actor_type,action,resource_type,resource_id,metadata)
+         VALUES($1,'system',$2,'notification',$3,$4::jsonb)`,
+        [
+          notification.organization_id,
+          `notification.${status}`,
+          notificationId,
+          JSON.stringify({ total, accepted: success, failed }),
+        ],
+      );
+      await client.query(
+        `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload) SELECT organization_id,'notification',id,$2,$3::jsonb FROM notifications WHERE id=$1`,
+        [
+          notificationId,
+          `notification.${status}`,
+          JSON.stringify({ notificationId, total, accepted: success, failed }),
+        ],
+      );
+      await client.query(
+        `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload)
+       SELECT organization_id,'notification',id,'notification.metrics_requested',$2::jsonb
+         FROM notifications WHERE id=$1`,
+        [notificationId, JSON.stringify({ notificationId })],
+      );
+      await client.query('COMMIT');
+      return status;
+    } catch (error: unknown) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+}
+
+export class MetricsAggregator {
+  public constructor(private readonly pool: Pool) {}
+  public async aggregate(notificationId: string) {
+    await this.pool.query(
+      `INSERT INTO notification_metrics_daily(organization_id,notification_id,metric_date,platform,targeted_count,attempted_count,accepted_count,delivered_count,failed_count,invalid_count,opened_count,clicked_count,unique_opened_count,unique_clicked_count) SELECT n.organization_id,n.id,CURRENT_DATE,ps.platform,count(DISTINCT da.push_subscription_id),count(*),count(*) FILTER(WHERE da.status='accepted'),count(*) FILTER(WHERE da.status='delivered'),count(*) FILTER(WHERE da.status IN ('failed','throttled','unknown')),count(*) FILTER(WHERE da.status='invalid_token'),0,0,0,0 FROM notifications n JOIN delivery_attempts da ON da.notification_id=n.id JOIN push_subscriptions ps ON ps.id=da.push_subscription_id WHERE n.id=$1 GROUP BY n.organization_id,n.id,ps.platform ON CONFLICT(organization_id,notification_id,metric_date,platform) DO UPDATE SET targeted_count=EXCLUDED.targeted_count,attempted_count=EXCLUDED.attempted_count,accepted_count=EXCLUDED.accepted_count,delivered_count=EXCLUDED.delivered_count,failed_count=EXCLUDED.failed_count,invalid_count=EXCLUDED.invalid_count,updated_at=now()`,
+      [notificationId],
+    );
+  }
+}
+
+export class EngineRuntime {
+  public readonly pool: Pool;
+  public readonly queues: QueueRegistry;
+  private readonly workers: Worker<Record<string, unknown>>[] = [];
+  public readonly outbox: OutboxPublisher;
+  public readonly scheduler: Scheduler;
+  public readonly resolver: AudienceResolver;
+  public readonly delivery: DeliveryProcessor;
+  public readonly testSend: TestSendProcessor;
+  public readonly finalizer: Finalizer;
+  public readonly metrics: MetricsAggregator;
+  public constructor(private readonly config: EngineConfig) {
+    this.pool = new Pool({ connectionString: config.databaseUrl });
+    this.queues = new QueueRegistry(config.redisUrl);
+    this.outbox = new OutboxPublisher(this.pool, this.queues);
+    this.scheduler = new Scheduler(this.pool);
+    this.resolver = new AudienceResolver(this.pool, config.batchSize);
+    this.delivery = new DeliveryProcessor(
+      this.pool,
+      { fcm: new MockPushProvider('fcm'), web_push: new MockPushProvider('web_push') },
+      config.maxAttempts,
+    );
+    this.testSend = new TestSendProcessor(this.pool, {
+      fcm: new MockPushProvider('fcm'),
+      web_push: new MockPushProvider('web_push'),
+    });
+    this.finalizer = new Finalizer(this.pool);
+    this.metrics = new MetricsAggregator(this.pool);
+  }
+  public start(): void {
+    const connection = redisConnection(this.config.redisUrl);
+    this.workers.push(
+      new Worker<Record<string, unknown>>(
+        'notification.resolve',
+        async (job) =>
+          job.name === 'notification.test_send_requested'
+            ? this.testSend.send(String(job.data.outboxEventId))
+            : this.resolver.resolve(String(job.data.notificationId)),
+        { connection, concurrency: this.config.resolveConcurrency },
+      ),
+      new Worker<Record<string, unknown>>(
+        'notification.deliver.fcm',
+        async (job) => this.delivery.deliver(String(job.data.batchId)),
+        { connection, concurrency: this.config.deliveryConcurrency },
+      ),
+      new Worker<Record<string, unknown>>(
+        'notification.deliver.webpush',
+        async (job) => this.delivery.deliver(String(job.data.batchId)),
+        { connection, concurrency: this.config.deliveryConcurrency },
+      ),
+      new Worker<Record<string, unknown>>(
+        'notification.finalize',
+        async (job) => this.finalizer.finalize(String(job.data.notificationId)),
+        { connection },
+      ),
+      new Worker<Record<string, unknown>>(
+        'notification.schedule',
+        async () => this.scheduler.enqueueDue(),
+        { connection },
+      ),
+      new Worker<Record<string, unknown>>(
+        'notification.metrics',
+        async (job) => this.metrics.aggregate(String(job.data.notificationId)),
+        { connection },
+      ),
+      new Worker<Record<string, unknown>>(
+        'subscription.cleanup',
+        async () =>
+          this.pool.query(
+            `UPDATE push_subscriptions SET status='expired',updated_at=now()
+              WHERE status='active' AND expires_at IS NOT NULL AND expires_at<=now()`,
+          ),
+        { connection },
+      ),
+      new Worker<Record<string, unknown>>(
+        'deadletter.recovery',
+        async (job) => this.recoverDeadLetter(String(job.data.deadLetterId)),
+        { connection },
+      ),
+    );
+    for (const worker of this.workers) {
+      worker.on('failed', (job, error) => {
+        if (job) void this.deadLetter(worker.name, job, error);
+      });
+    }
+  }
+
+  private async deadLetter(
+    sourceQueue: string,
+    job: Job<Record<string, unknown>>,
+    error: Error,
+  ): Promise<void> {
+    const notificationId =
+      typeof job.data.notificationId === 'string' ? job.data.notificationId : null;
+    if (!notificationId) return;
+    const organization = await this.pool.query<{ organization_id: string }>(
+      'SELECT organization_id FROM notifications WHERE id=$1',
+      [notificationId],
+    );
+    if (!organization.rows[0]) return;
+    const payload = Object.fromEntries(
+      ['notificationId', 'batchId', 'deadLetterId']
+        .filter((key) => typeof job.data[key] === 'string')
+        .map((key) => [key, job.data[key]]),
+    );
+    await this.pool.query(
+      `INSERT INTO dead_letter_items
+        (organization_id,source_queue,job_name,job_key,payload,error_code,error_message,
+         stack_trace,attempts,failed_at)
+       VALUES($1,$2,$3,$4,$5::jsonb,'WORKER_FAILED',$6,$7,$8,now())`,
+      [
+        organization.rows[0].organization_id,
+        sourceQueue,
+        job.name,
+        job.id ?? null,
+        JSON.stringify(payload),
+        error.message.slice(0, 4000),
+        error.stack ?? null,
+        Math.max(1, job.attemptsMade),
+      ],
+    );
+  }
+
+  private async recoverDeadLetter(id: string): Promise<void> {
+    const result = await this.pool.query<{
+      source_queue: string;
+      job_name: string;
+      payload: Record<string, unknown>;
+    }>('SELECT source_queue,job_name,payload FROM dead_letter_items WHERE id=$1', [id]);
+    const item = result.rows[0];
+    if (!item || !NOTIFICATION_QUEUES.includes(item.source_queue as NotificationQueue)) return;
+    const sourceQueue = item.source_queue as NotificationQueue;
+    if (sourceQueue === 'deadletter.recovery') return;
+    const payload = Object.fromEntries(
+      ['notificationId', 'batchId']
+        .filter((key) => typeof item.payload[key] === 'string')
+        .map((key) => [key, item.payload[key]]),
+    );
+    await this.queues
+      .get(sourceQueue)
+      .add(item.job_name, payload, { jobId: `deadletter-recovery-${id}` });
+  }
+  public async close(): Promise<void> {
+    await Promise.all(this.workers.map((worker) => worker.close()));
+    await this.queues.close();
+    await this.pool.end();
+  }
+}

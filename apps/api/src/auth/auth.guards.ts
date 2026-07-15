@@ -219,7 +219,11 @@ export class StepUpGuard implements CanActivate {
         throw new AuthError('AUTH_STEP_UP_INVALID', 403, 'Step-up token binding is invalid.');
       }
       const body = request.body as Readonly<Record<string, unknown>> | undefined;
-      if (claims.recipientCount !== undefined && body?.recipientCount !== claims.recipientCount) {
+      if (
+        claims.recipientCount !== undefined &&
+        body?.recipientCount !== claims.recipientCount &&
+        body?.expectedRecipientCount !== claims.recipientCount
+      ) {
         throw new AuthError('AUTH_STEP_UP_INVALID', 403, 'Step-up token binding is invalid.');
       }
       if (
