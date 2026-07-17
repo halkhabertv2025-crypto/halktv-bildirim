@@ -175,4 +175,14 @@ export class NotificationController {
   public deliveries(@Param('id') id: string, @CurrentActor() actor: PermissionContext) {
     return this.notifications.related(id, 'delivery_attempts', actor);
   }
+  @Get(':id/approvals')
+  @RequirePermissions('notifications.read')
+  public approvals(@Param('id') id: string, @CurrentActor() actor: PermissionContext) {
+    return this.notifications.related(id, 'notification_approvals', actor);
+  }
+  @Get(':id/audit')
+  @RequirePermissions('audit.read')
+  public audit(@Param('id') id: string, @CurrentActor() actor: PermissionContext) {
+    return this.notifications.related(id, 'audit_logs', actor);
+  }
 }

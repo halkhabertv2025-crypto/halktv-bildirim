@@ -5,6 +5,7 @@ import {
   Public,
   RequireAnyPermission,
   RequirePermissions,
+  RequireStepUp,
 } from '../auth/auth.decorators.js';
 import { requestMetadata } from '../auth/auth.guards.js';
 import { APP_CONFIG, type AuthConfig, type PermissionContext } from '../auth/auth.types.js';
@@ -195,6 +196,7 @@ export class ProviderController {
   }
 
   @Post(':id/test')
+  @RequireStepUp('provider.test')
   public test(
     @Param('id') id: string,
     @Body() body: unknown,

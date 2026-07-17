@@ -1,6 +1,6 @@
 import { Body, Controller, Get, Param, Post, Req } from '@nestjs/common';
 import type { FastifyRequest } from 'fastify';
-import { CurrentActor, RequirePermissions } from '../auth/auth.decorators.js';
+import { CurrentActor, RequirePermissions, RequireStepUp } from '../auth/auth.decorators.js';
 import { requestMetadata } from '../auth/auth.guards.js';
 import type { PermissionContext } from '../auth/auth.types.js';
 import { OperationsService } from './operations.service.js';
@@ -15,7 +15,9 @@ export class OperationsController {
   @Get('dead-letters') public deadLetters(@CurrentActor() actor: PermissionContext) {
     return this.operations.deadLetters(actor);
   }
-  @Post('dead-letters/:id/requeue') public requeue(
+  @Post('dead-letters/:id/requeue')
+  @RequireStepUp('deadletter.requeue')
+  public requeue(
     @Param('id') id: string,
     @Body('reason') reason: string | undefined,
     @CurrentActor() actor: PermissionContext,

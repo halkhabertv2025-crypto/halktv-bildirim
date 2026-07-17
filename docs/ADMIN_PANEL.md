@@ -9,6 +9,38 @@
 
 ---
 
+## Implemented Console Boundary (2026-07-17)
+
+The reviewed implementation uses a direct, credentialed API client with an
+in-memory access token. Refresh tokens remain in the API-owned HttpOnly,
+SameSite=Strict cookie. A separate non-secret HttpOnly session marker is used
+only for the Next.js route redirect boundary; it is not accepted as
+authentication or authorization.
+
+Implemented routes include login, MFA and recovery, step-up, dashboard,
+notification list/create/edit/detail/approval, devices, subscriptions, topics,
+segments, providers, operations, API keys, security events, account security
+and sessions. Navigation is permission-aware, while every sensitive API
+operation remains protected by backend permission and step-up guards.
+
+The minimal new backend surface is limited to organization-scoped dashboard
+aggregation, topic list/create, segment list/get/create/update, audit list, and
+notification approval/audit related views. Topic and segment writes validate a
+fixed DSL, use optimistic locking where applicable, and append audit records in
+the same transaction.
+
+Provider secret references are intentionally omitted from list responses.
+Current provider configuration remains operationally viewable as a sanitized
+summary; no service-account JSON, VAPID private key, push token, browser
+endpoint, p256dh or auth value is rendered.
+
+Charts described below remain a future enhancement where the current API has
+no stable time-series endpoint. The implemented dashboard provides the same
+operational facts as accessible cards and tables so no information is
+available only through color or graphics.
+
+---
+
 ## 1. Product Goals
 
 The Admin Panel is designed for newsroom speed and operational safety.

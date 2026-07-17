@@ -480,14 +480,28 @@ export class NotificationService {
 
   public async related(
     id: string,
-    table: 'notification_jobs' | 'delivery_batches' | 'delivery_attempts',
+    table:
+      | 'notification_jobs'
+      | 'delivery_batches'
+      | 'delivery_attempts'
+      | 'notification_approvals'
+      | 'audit_logs',
     actor: PermissionContext,
   ) {
     await this.get(id, actor);
-    const result = await this.database.query(
-      `SELECT * FROM ${table} WHERE notification_id=$1 ORDER BY created_at DESC LIMIT 100`,
-      [id],
-    );
+    const result =
+      table === 'audit_logs'
+        ? await this.database.query(
+            `SELECT id,actor_type,action,resource_type,resource_id,metadata,created_at
+             FROM audit_logs
+             WHERE organization_id=$1 AND resource_type='notification' AND resource_id=$2
+             ORDER BY created_at DESC LIMIT 100`,
+            [actor.organizationId, id],
+          )
+        : await this.database.query(
+            `SELECT * FROM ${table} WHERE notification_id=$1 ORDER BY created_at DESC LIMIT 100`,
+            [id],
+          );
     return { data: result.rows };
   }
 
