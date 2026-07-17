@@ -154,3 +154,11 @@ tokens and Web Push endpoint keys are never copied into queue payloads.
 Notification Engine Phase 1 uses deterministic mock FCM and Web Push adapters. Production startup
 rejects mock mode unless `ALLOW_PRODUCTION_MOCK_PROVIDER=true` is deliberately set for an isolated
 safe environment.
+
+The forward-only notification-engine migration adds `delivery_batch_recipients` as the durable,
+exact membership of each planned batch. Workers verify the stored SHA-256 checksum against these
+rows before delivery, skip subscriptions that became inactive, and retry only unresolved transient
+results. Scope validation rejects a batch, notification, organization, or subscription mismatch.
+Rollback requires stopping delivery workers, preserving any required attempt history, then removing
+the trigger/function and table through a reviewed compensating migration; applied migrations are
+never edited in place.

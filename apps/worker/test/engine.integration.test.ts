@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { EngineRuntime } from '../src/engine.js';
@@ -13,8 +13,15 @@ describe('worker PostgreSQL and BullMQ integration', () => {
     redisUrl,
     batchSize: 500,
     maxAttempts: 5,
+    retryBackoffMs: [0, 5_000, 30_000, 120_000, 600_000],
     resolveConcurrency: 1,
     deliveryConcurrency: 1,
+    circuitFailurePercent: 50,
+    circuitMinSamples: 100,
+    circuitConsecutiveFailures: 20,
+    mockScenarioDefault: 'success',
+    recipientVariancePercent: 2,
+    recipientVarianceAbsolute: 1000,
   });
   const organizationId = randomUUID();
   const userId = randomUUID();
@@ -77,5 +84,142 @@ describe('worker PostgreSQL and BullMQ integration', () => {
       [notificationId],
     );
     expect(result.rows[0]).toMatchObject({ status: 'queued', jobs: '1', audits: '1', events: '1' });
+  });
+
+  it('persists exact batch membership and processes a mock delivery idempotently', async () => {
+    const providerConfigId = randomUUID();
+    const deviceId = randomUUID();
+    const subscriptionId = randomUUID();
+    const notificationId = randomUUID();
+    const fingerprint = createHash('sha256').update(subscriptionId).digest('hex');
+    await pool.query(
+      `INSERT INTO provider_configs
+        (id,organization_id,provider,name,environment,enabled,project_identifier,config)
+       VALUES($1,$2,'fcm','Worker mock FCM','development',true,'mock-project','{}'::jsonb)`,
+      [providerConfigId, organizationId],
+    );
+    await pool.query(
+      `INSERT INTO devices(id,organization_id,platform,environment,installation_id)
+       VALUES($1,$2,'android','development',$3)`,
+      [deviceId, organizationId, `installation-${deviceId}`],
+    );
+    await pool.query(
+      `INSERT INTO push_subscriptions
+        (id,organization_id,device_id,provider_config_id,platform,status,
+         token_ciphertext,token_fingerprint)
+       VALUES($1,$2,$3,$4,'android','active',$5,$6)`,
+      [
+        subscriptionId,
+        organizationId,
+        deviceId,
+        providerConfigId,
+        Buffer.from('ciphertext'),
+        fingerprint,
+      ],
+    );
+    await pool.query(
+      `INSERT INTO notifications
+        (id,organization_id,status,priority,title,body,ttl_seconds,created_by_user_id,
+         queued_at,expected_recipient_count)
+       VALUES($1,$2,'queued','normal','Durable batch','Mock only',60,$3,now(),1)`,
+      [notificationId, organizationId, userId],
+    );
+    await pool.query(
+      `INSERT INTO notification_targets(notification_id,target_type,include)
+       VALUES($1,'all',true)`,
+      [notificationId],
+    );
+    await pool.query(
+      `INSERT INTO notification_jobs
+        (notification_id,organization_id,job_type,status,priority,scheduled_for)
+       VALUES($1,$2,'resolve','pending',50,now())`,
+      [notificationId, organizationId],
+    );
+
+    expect(await runtime.resolver.resolve(notificationId)).toBe(1);
+    const batch = await pool.query<{ id: string; checksum: string }>(
+      'SELECT id,checksum FROM delivery_batches WHERE notification_id=$1',
+      [notificationId],
+    );
+    expect(batch.rows).toHaveLength(1);
+    const batchId = batch.rows[0]?.id;
+    expect(batchId).toBeTypeOf('string');
+    expect(
+      (
+        await pool.query<{ count: string }>(
+          'SELECT count(*)::text AS count FROM delivery_batch_recipients WHERE delivery_batch_id=$1',
+          [batchId],
+        )
+      ).rows[0]?.count,
+    ).toBe('1');
+
+    await runtime.delivery.deliver(String(batchId));
+    await runtime.delivery.deliver(String(batchId));
+    expect(
+      (
+        await pool.query<{ count: string }>(
+          'SELECT count(*)::text AS count FROM delivery_attempts WHERE notification_id=$1',
+          [notificationId],
+        )
+      ).rows[0]?.count,
+    ).toBe('1');
+    expect(await runtime.finalizer.finalize(notificationId)).toBe('completed');
+    await runtime.metrics.aggregate(notificationId);
+    expect(
+      (
+        await pool.query<{ accepted_count: string }>(
+          'SELECT accepted_count::text FROM notification_metrics_daily WHERE notification_id=$1',
+          [notificationId],
+        )
+      ).rows[0]?.accepted_count,
+    ).toBe('1');
+  });
+
+  it('returns a materially changed audience for renewed recipient confirmation', async () => {
+    const notificationId = randomUUID();
+    await pool.query(
+      `INSERT INTO notifications
+        (id,organization_id,status,priority,title,body,ttl_seconds,created_by_user_id,
+         queued_at,expected_recipient_count)
+       VALUES($1,$2,'queued','normal','Audience changed','Mock only',60,$3,now(),1002)`,
+      [notificationId, organizationId, userId],
+    );
+    await pool.query(
+      `INSERT INTO notification_targets(notification_id,target_type,include)
+       VALUES($1,'all',true)`,
+      [notificationId],
+    );
+    await pool.query(
+      `INSERT INTO notification_jobs
+        (notification_id,organization_id,job_type,status,priority,scheduled_for)
+       VALUES($1,$2,'resolve','pending',50,now())`,
+      [notificationId, organizationId],
+    );
+
+    expect(await runtime.resolver.resolve(notificationId)).toBe(1);
+    const result = await pool.query<{
+      status: string;
+      final_recipient_count: string;
+      batches: string;
+      failed_jobs: string;
+      audits: string;
+    }>(
+      `SELECT n.status,n.final_recipient_count::text,
+        (SELECT count(*)::text FROM delivery_batches WHERE notification_id=n.id) batches,
+        (SELECT count(*)::text FROM notification_jobs
+          WHERE notification_id=n.id AND status='failed'
+            AND last_error_code='RECIPIENT_COUNT_CHANGED') failed_jobs,
+        (SELECT count(*)::text FROM audit_logs
+          WHERE resource_id=n.id AND action='notification.recipient_confirmation_required') audits
+       FROM notifications n WHERE n.id=$1`,
+      [notificationId],
+    );
+    expect(result.rows[0]).toMatchObject({
+      status: 'draft',
+      final_recipient_count: '1',
+      batches: '0',
+      failed_jobs: '1',
+      audits: '1',
+    });
   });
 });

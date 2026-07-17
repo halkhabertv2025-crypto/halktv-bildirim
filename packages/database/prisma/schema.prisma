@@ -200,6 +200,7 @@ model Organization {
   testRecipients           NotificationTestRecipient[]
   notificationJobs         NotificationJob[]
   deliveryAttempts         DeliveryAttempt[]
+  deliveryBatchRecipients  DeliveryBatchRecipient[]
   notificationEvents       NotificationEvent[]
   notificationMetricsDaily NotificationMetricsDaily[]
   audienceMetricsDaily     AudienceMetricsDaily[]
@@ -533,10 +534,11 @@ model PushSubscription {
   updatedAt           DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   deletedAt           DateTime?          @map("deleted_at") @db.Timestamptz(6)
 
-  organization     Organization        @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_organization_fk")
-  device           Device              @relation(fields: [deviceId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "push_subscriptions_device_fk")
-  providerConfig   ProviderConfig      @relation(fields: [providerConfigId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_provider_config_fk")
+  organization     Organization             @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_organization_fk")
+  device           Device                   @relation(fields: [deviceId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "push_subscriptions_device_fk")
+  providerConfig   ProviderConfig           @relation(fields: [providerConfigId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_provider_config_fk")
   deliveryAttempts DeliveryAttempt[]
+  batchRecipients  DeliveryBatchRecipient[]
   events           NotificationEvent[]
 
   @@map("push_subscriptions")
@@ -685,6 +687,7 @@ model Notification {
   deliveryBatches  DeliveryBatch[]
   segmentSnapshots SegmentSnapshot[]
   deliveryAttempts DeliveryAttempt[]
+  batchRecipients  DeliveryBatchRecipient[]
   events           NotificationEvent[]
   metricsDaily     NotificationMetricsDaily[]
 
@@ -808,15 +811,35 @@ model DeliveryBatch {
   createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
 
-  notification     Notification      @relation(fields: [notificationId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "delivery_batches_notification_fk")
-  providerConfig   ProviderConfig    @relation(fields: [providerConfigId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "delivery_batches_provider_config_fk")
+  notification     Notification             @relation(fields: [notificationId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "delivery_batches_notification_fk")
+  providerConfig   ProviderConfig           @relation(fields: [providerConfigId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "delivery_batches_provider_config_fk")
   deliveryAttempts DeliveryAttempt[]
+  recipients       DeliveryBatchRecipient[]
 
   @@unique([notificationId, platform, batchNumber], map: "delivery_batches_notification_number_uq")
   @@index([status, createdAt], map: "delivery_batches_status_idx")
   @@index([providerConfigId], map: "delivery_batches_provider_config_idx")
   @@index([notificationId], map: "delivery_batches_notification_idx")
   @@map("delivery_batches")
+}
+
+model DeliveryBatchRecipient {
+  deliveryBatchId    String   @map("delivery_batch_id") @db.Uuid
+  notificationId     String   @map("notification_id") @db.Uuid
+  organizationId     String   @map("organization_id") @db.Uuid
+  pushSubscriptionId String   @map("push_subscription_id") @db.Uuid
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  deliveryBatch    DeliveryBatch    @relation(fields: [deliveryBatchId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "delivery_batch_recipients_batch_fk")
+  notification     Notification     @relation(fields: [notificationId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "delivery_batch_recipients_notification_fk")
+  organization     Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "delivery_batch_recipients_organization_fk")
+  pushSubscription PushSubscription @relation(fields: [pushSubscriptionId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "delivery_batch_recipients_subscription_fk")
+
+  @@id([deliveryBatchId, pushSubscriptionId], map: "delivery_batch_recipients_pk")
+  @@unique([notificationId, pushSubscriptionId], map: "delivery_batch_recipients_notification_subscription_uq")
+  @@index([pushSubscriptionId], map: "delivery_batch_recipients_subscription_idx")
+  @@index([organizationId, notificationId], map: "delivery_batch_recipients_organization_notification_idx")
+  @@map("delivery_batch_recipients")
 }
 
 model DeliveryAttempt {

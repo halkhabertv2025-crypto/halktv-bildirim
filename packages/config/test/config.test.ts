@@ -36,6 +36,27 @@ describe('parseConfig', () => {
     ).toThrow();
   });
 
+  it('validates notification retry and mock scenario configuration', () => {
+    const parsed = parseConfig({
+      DATABASE_URL: 'postgresql://localhost/pulse',
+      REDIS_URL: 'redis://localhost',
+      NOTIFICATION_RETRY_BACKOFF_MS: '0,250,1000',
+      MOCK_PROVIDER_DEFAULT_SCENARIO: 'timeout',
+      ...authConfig,
+    });
+    expect(parsed.NOTIFICATION_RETRY_BACKOFF_MS).toEqual([0, 250, 1000]);
+    expect(parsed.MOCK_PROVIDER_DEFAULT_SCENARIO).toBe('timeout');
+    expect(() =>
+      parseConfig({
+        DATABASE_URL: 'postgresql://localhost/pulse',
+        REDIS_URL: 'redis://localhost',
+        NOTIFICATION_RETRY_BACKOFF_MS: 'now',
+        MOCK_PROVIDER_DEFAULT_SCENARIO: 'real-network',
+        ...authConfig,
+      }),
+    ).toThrow();
+  });
+
   it('requires production secure cookies and signing material', () => {
     expect(() =>
       parseConfig({

@@ -17,4 +17,17 @@ describe('worker provider wiring', () => {
       }),
     ).toThrow('Mock providers are disabled in production.');
   });
+
+  it('rejects invalid mock scenario and retry configuration', () => {
+    const base = {
+      DATABASE_URL: 'postgresql://local.invalid/test',
+      REDIS_URL: 'redis://localhost:56379',
+    };
+    expect(() =>
+      createRuntime({ ...base, MOCK_PROVIDER_DEFAULT_SCENARIO: 'real-network' }),
+    ).toThrow('MOCK_PROVIDER_DEFAULT_SCENARIO is invalid.');
+    expect(() => createRuntime({ ...base, NOTIFICATION_RETRY_BACKOFF_MS: 'soon' })).toThrow(
+      'NOTIFICATION_RETRY_BACKOFF_MS must be comma-separated milliseconds.',
+    );
+  });
 });

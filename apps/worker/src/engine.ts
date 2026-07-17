@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto';
 import { Queue, Worker, type Job } from 'bullmq';
 import {
   CircuitBreaker,
+  exceedsRecipientVariance,
   MockPushProvider,
   NOTIFICATION_PRIORITY,
   NOTIFICATION_QUEUES,
   retryDelayMs,
   type NotificationQueue,
+  type MockScenario,
   type PushProvider,
 } from '@pulse/shared';
 import { Pool } from 'pg';
@@ -16,8 +18,15 @@ export interface EngineConfig {
   readonly redisUrl: string;
   readonly batchSize: number;
   readonly maxAttempts: number;
+  readonly retryBackoffMs: readonly number[];
   readonly resolveConcurrency: number;
   readonly deliveryConcurrency: number;
+  readonly circuitFailurePercent: number;
+  readonly circuitMinSamples: number;
+  readonly circuitConsecutiveFailures: number;
+  readonly mockScenarioDefault: MockScenario;
+  readonly recipientVariancePercent: number;
+  readonly recipientVarianceAbsolute: number;
 }
 
 function redisConnection(url: string) {
@@ -111,6 +120,7 @@ export class OutboxPublisher {
         : 'notification.deliver.fcm';
     if (eventType === 'notification.cancelled') return 'notification.finalize';
     if (eventType.startsWith('webhook.')) return 'webhook.deliver';
+    if (eventType === 'deadletter.recovery_requested') return 'deadletter.recovery';
     return null;
   }
 }
@@ -171,6 +181,8 @@ export class AudienceResolver {
   public constructor(
     private readonly pool: Pool,
     private readonly batchSize = 500,
+    private readonly recipientVarianceAbsolute = 1000,
+    private readonly recipientVariancePercent = 2,
   ) {}
   public async resolve(notificationId: string): Promise<number> {
     const client = await this.pool.connect();
@@ -180,9 +192,13 @@ export class AudienceResolver {
         organization_id: string;
         priority: keyof typeof NOTIFICATION_PRIORITY;
         status: string;
-      }>(`SELECT organization_id,priority,status FROM notifications WHERE id=$1 FOR UPDATE`, [
-        notificationId,
-      ]);
+        expected_recipient_count: string | null;
+        approved_at: Date | null;
+      }>(
+        `SELECT organization_id,priority,status,expected_recipient_count::text,approved_at
+           FROM notifications WHERE id=$1 FOR UPDATE`,
+        [notificationId],
+      );
       const item = notification.rows[0];
       if (!item || !['queued', 'sending'].includes(item.status)) {
         await client.query('ROLLBACK');
@@ -254,6 +270,14 @@ export class AudienceResolver {
           );
           const batchRow = batch.rows[0];
           if (batchRow) {
+            for (const recipient of rows) {
+              await client.query(
+                `INSERT INTO delivery_batch_recipients
+                  (delivery_batch_id,notification_id,organization_id,push_subscription_id)
+                 VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
+                [batchRow.id, notificationId, item.organization_id, recipient.id],
+              );
+            }
             const queueJobId = `batch-${batchRow.id}`;
             await client.query(
               `UPDATE delivery_batches SET queue_job_id=$2,status='queued',updated_at=now() WHERE id=$1`,
@@ -270,6 +294,65 @@ export class AudienceResolver {
             );
           }
         }
+      }
+      const expectedRecipientCount =
+        item.expected_recipient_count === null ? null : Number(item.expected_recipient_count);
+      if (
+        expectedRecipientCount !== null &&
+        exceedsRecipientVariance(
+          expectedRecipientCount,
+          recipientCount,
+          this.recipientVarianceAbsolute,
+          this.recipientVariancePercent,
+        )
+      ) {
+        await client.query(
+          `DELETE FROM outbox_events oe USING delivery_batches db
+            WHERE oe.aggregate_type='delivery_batch' AND oe.aggregate_id=db.id
+              AND db.notification_id=$1 AND oe.published_at IS NULL`,
+          [notificationId],
+        );
+        await client.query('DELETE FROM delivery_batches WHERE notification_id=$1', [
+          notificationId,
+        ]);
+        const restoredStatus = item.approved_at ? 'approved' : 'draft';
+        await client.query(
+          `UPDATE notifications SET status=$2,final_recipient_count=$3,queued_at=NULL,
+             send_started_at=NULL,version=version+1,updated_at=now() WHERE id=$1`,
+          [notificationId, restoredStatus, recipientCount],
+        );
+        await client.query(
+          `UPDATE notification_jobs SET status='failed',completed_at=now(),
+             last_error_code='RECIPIENT_COUNT_CHANGED',
+             last_error_message='Audience changed beyond the confirmed threshold',updated_at=now()
+            WHERE notification_id=$1 AND job_type='resolve'
+              AND status IN ('pending','queued','processing')`,
+          [notificationId],
+        );
+        await client.query(
+          `INSERT INTO audit_logs(organization_id,actor_type,action,resource_type,resource_id,metadata)
+           VALUES($1,'system','notification.recipient_confirmation_required','notification',$2,$3::jsonb)`,
+          [
+            item.organization_id,
+            notificationId,
+            JSON.stringify({ expectedRecipientCount, finalRecipientCount: recipientCount }),
+          ],
+        );
+        await client.query(
+          `INSERT INTO outbox_events(organization_id,aggregate_type,aggregate_id,event_type,payload)
+           VALUES($1,'notification',$2,'notification.recipient_confirmation_required',$3::jsonb)`,
+          [
+            item.organization_id,
+            notificationId,
+            JSON.stringify({
+              notificationId,
+              expectedRecipientCount,
+              finalRecipientCount: recipientCount,
+            }),
+          ],
+        );
+        await client.query('COMMIT');
+        return recipientCount;
       }
       await client.query(
         `UPDATE notifications SET final_recipient_count=$2,updated_at=now() WHERE id=$1`,
@@ -358,19 +441,29 @@ export class AudienceResolver {
                           SELECT 1 FROM device_topics ds JOIN topics ts ON ts.id=ds.topic_id
                            WHERE ds.device_id=d.id AND ds.unsubscribed_at IS NULL
                              AND ts.organization_id=$1 AND ts.deleted_at IS NULL AND ts.slug=rule->>'value')
-                      ELSE false END))))
+                      ELSE false END)))
           ))
      ORDER BY ps.id LIMIT $4`;
   }
 }
 
 export class DeliveryProcessor {
-  private readonly circuits = { fcm: new CircuitBreaker(), web_push: new CircuitBreaker() };
+  private readonly circuits: Readonly<Record<'fcm' | 'web_push', CircuitBreaker>>;
   public constructor(
     private readonly pool: Pool,
     private readonly providers: Readonly<Record<'fcm' | 'web_push', PushProvider>>,
     private readonly maxAttempts = 5,
-  ) {}
+    circuit = { failurePercent: 50, minSamples: 100, consecutiveFailures: 20 },
+    private readonly retryBackoffMs: readonly number[] = [0, 5_000, 30_000, 120_000, 600_000],
+  ) {
+    const createCircuit = () =>
+      new CircuitBreaker(
+        circuit.consecutiveFailures,
+        circuit.minSamples,
+        circuit.failurePercent / 100,
+      );
+    this.circuits = { fcm: createCircuit(), web_push: createCircuit() };
+  }
   public async deliver(batchId: string): Promise<void> {
     const batchResult = await this.pool.query<{
       notification_id: string;
@@ -457,10 +550,10 @@ export class DeliveryProcessor {
     const result = await this.providers[providerKind].sendBatch({
       notificationId: batch.notification_id,
       message: { title: note.title, body: note.body, ttlSeconds: note.ttl_seconds },
-      recipients: recipients.map((row) => ({
-        subscriptionId: row.id,
-        scenario: this.scenario(row.token_fingerprint ?? row.endpoint_fingerprint),
-      })),
+      recipients: recipients.map((row) => {
+        const scenario = this.scenario(row.token_fingerprint ?? row.endpoint_fingerprint);
+        return scenario ? { subscriptionId: row.id, scenario } : { subscriptionId: row.id };
+      }),
     });
     let retry = false;
     let retryAfterMs: number | undefined;
@@ -471,7 +564,12 @@ export class DeliveryProcessor {
       );
       const number = Number(attempts.rows[0]?.next ?? 1);
       await this.pool.query(
-        `INSERT INTO delivery_attempts(organization_id,notification_id,delivery_batch_id,push_subscription_id,attempt_number,provider,status,provider_error_code,attempted_at,accepted_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,now(),$9)`,
+        `INSERT INTO delivery_attempts
+          (organization_id,notification_id,delivery_batch_id,push_subscription_id,
+           attempt_number,provider,status,provider_error_code,attempted_at,accepted_at,delivered_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7::delivery_status,$8,now(),
+           CASE WHEN $7::delivery_status IN ('accepted','delivered') THEN now() END,
+           CASE WHEN $7::delivery_status='delivered' THEN now() END)`,
         [
           note.organization_id,
           batch.notification_id,
@@ -481,7 +579,6 @@ export class DeliveryProcessor {
           providerKind,
           delivery.status,
           delivery.code,
-          delivery.status === 'accepted' ? new Date() : null,
         ],
       );
       if (delivery.status === 'invalid_token')
@@ -489,7 +586,7 @@ export class DeliveryProcessor {
           `UPDATE push_subscriptions SET status='invalid',invalid_reason=$2,last_failure_at=now(),failure_count=failure_count+1,updated_at=now() WHERE id=$1`,
           [delivery.subscriptionId, delivery.code],
         );
-      else if (delivery.status === 'accepted')
+      else if (delivery.status === 'accepted' || delivery.status === 'delivered')
         await this.pool.query(
           `UPDATE push_subscriptions SET last_success_at=now(),failure_count=0,updated_at=now() WHERE id=$1`,
           [delivery.subscriptionId],
@@ -500,7 +597,7 @@ export class DeliveryProcessor {
           [delivery.subscriptionId],
         );
       this.circuits[providerKind].record(
-        delivery.status === 'accepted' || delivery.status === 'invalid_token',
+        ['accepted', 'delivered', 'invalid_token'].includes(delivery.status),
       );
       retry ||= delivery.retryable && number < this.maxAttempts;
       if (delivery.retryAfterMs !== undefined)
@@ -528,7 +625,7 @@ export class DeliveryProcessor {
             batchId,
             notificationId: batch.notification_id,
             platform: batch.platform,
-            delayMs: retryDelayMs(attempt, retryAfterMs),
+            delayMs: retryDelayMs(attempt, retryAfterMs, this.retryBackoffMs),
           }),
         ],
       );
@@ -548,9 +645,10 @@ export class DeliveryProcessor {
       );
     }
   }
-  private scenario(fingerprint: string | null) {
-    if (!fingerprint) return 'success' as const;
+  private scenario(fingerprint: string | null): MockScenario | undefined {
+    if (!fingerprint) return undefined;
     for (const scenario of [
+      'delivered',
       'invalid_token',
       'throttled',
       'timeout',
@@ -564,7 +662,7 @@ export class DeliveryProcessor {
       )
         return scenario;
     }
-    return 'success' as const;
+    return undefined;
   }
 
   private async loadBatchRecipients(
@@ -574,32 +672,45 @@ export class DeliveryProcessor {
     platform: 'web' | 'android' | 'ios',
     checksum: string,
   ) {
-    let cursor = '00000000-0000-0000-0000-000000000000';
-    for (;;) {
-      const page = await this.pool.query<{
-        id: string;
-        token_fingerprint: string | null;
-        endpoint_fingerprint: string | null;
-      }>(
-        `SELECT id,token_fingerprint,endpoint_fingerprint FROM push_subscriptions
-          WHERE organization_id=$1 AND provider_config_id=$2 AND platform=$3 AND status='active'
-            AND deleted_at IS NULL AND id>$4::uuid ORDER BY id LIMIT 500`,
-        [organizationId, providerConfigId, platform, cursor],
-      );
-      if (page.rows.length === 0) return [];
-      const candidate = createHash('sha256')
-        .update(
-          `${notificationId}:${page.rows
-            .map((row) => row.id)
-            .sort()
-            .join(',')}:1`,
-        )
-        .digest('hex');
-      if (candidate === checksum) return page.rows;
-      const lastRecipient = page.rows.at(-1);
-      if (!lastRecipient) return [];
-      cursor = lastRecipient.id;
-    }
+    const members = await this.pool.query<{
+      id: string;
+      token_fingerprint: string | null;
+      endpoint_fingerprint: string | null;
+      subscription_status: string;
+      subscription_deleted_at: Date | null;
+      latest_status: string | null;
+      latest_code: string | null;
+    }>(
+      `SELECT ps.id,ps.token_fingerprint,ps.endpoint_fingerprint,
+              ps.status::text AS subscription_status,ps.deleted_at AS subscription_deleted_at,
+              latest.status::text AS latest_status,latest.provider_error_code AS latest_code
+         FROM delivery_batch_recipients dbr
+         JOIN push_subscriptions ps ON ps.id=dbr.push_subscription_id
+         LEFT JOIN LATERAL (
+           SELECT status,provider_error_code FROM delivery_attempts
+            WHERE delivery_batch_id=dbr.delivery_batch_id
+              AND push_subscription_id=dbr.push_subscription_id
+            ORDER BY attempt_number DESC LIMIT 1
+         ) latest ON true
+        WHERE dbr.delivery_batch_id=(
+          SELECT id FROM delivery_batches
+           WHERE notification_id=$1 AND provider_config_id=$2 AND platform=$3 AND checksum=$4)
+          AND dbr.organization_id=$5
+        ORDER BY ps.id`,
+      [notificationId, providerConfigId, platform, checksum, organizationId],
+    );
+    const candidate = createHash('sha256')
+      .update(`${notificationId}:${members.rows.map((row) => row.id).join(',')}:1`)
+      .digest('hex');
+    if (candidate !== checksum) throw new Error('Delivery batch recipient checksum mismatch.');
+    return members.rows.filter(
+      (row) =>
+        row.subscription_status === 'active' &&
+        row.subscription_deleted_at === null &&
+        (row.latest_status === null ||
+          ['throttled', 'unknown'].includes(row.latest_status) ||
+          (row.latest_status === 'failed' && row.latest_code === 'MOCK_UNAVAILABLE')),
+    );
   }
 }
 
@@ -695,7 +806,7 @@ export class Finalizer {
         return 'sending';
       }
       const counts = await client.query<{ total: string; success: string; failed: string }>(
-        `SELECT count(*)::text total,count(*) FILTER(WHERE status='accepted')::text success,
+        `SELECT count(*)::text total,count(*) FILTER(WHERE status IN ('accepted','delivered'))::text success,
               count(*) FILTER(WHERE status IN ('failed','invalid_token','throttled','unknown','expired'))::text failed
          FROM (SELECT DISTINCT ON (push_subscription_id) push_subscription_id,status
                  FROM delivery_attempts WHERE notification_id=$1
@@ -755,7 +866,7 @@ export class MetricsAggregator {
   public constructor(private readonly pool: Pool) {}
   public async aggregate(notificationId: string) {
     await this.pool.query(
-      `INSERT INTO notification_metrics_daily(organization_id,notification_id,metric_date,platform,targeted_count,attempted_count,accepted_count,delivered_count,failed_count,invalid_count,opened_count,clicked_count,unique_opened_count,unique_clicked_count) SELECT n.organization_id,n.id,CURRENT_DATE,ps.platform,count(DISTINCT da.push_subscription_id),count(*),count(*) FILTER(WHERE da.status='accepted'),count(*) FILTER(WHERE da.status='delivered'),count(*) FILTER(WHERE da.status IN ('failed','throttled','unknown')),count(*) FILTER(WHERE da.status='invalid_token'),0,0,0,0 FROM notifications n JOIN delivery_attempts da ON da.notification_id=n.id JOIN push_subscriptions ps ON ps.id=da.push_subscription_id WHERE n.id=$1 GROUP BY n.organization_id,n.id,ps.platform ON CONFLICT(organization_id,notification_id,metric_date,platform) DO UPDATE SET targeted_count=EXCLUDED.targeted_count,attempted_count=EXCLUDED.attempted_count,accepted_count=EXCLUDED.accepted_count,delivered_count=EXCLUDED.delivered_count,failed_count=EXCLUDED.failed_count,invalid_count=EXCLUDED.invalid_count,updated_at=now()`,
+      `INSERT INTO notification_metrics_daily(organization_id,notification_id,metric_date,platform,targeted_count,attempted_count,accepted_count,delivered_count,failed_count,invalid_count,opened_count,clicked_count,unique_opened_count,unique_clicked_count) SELECT n.organization_id,n.id,CURRENT_DATE,ps.platform,count(DISTINCT da.push_subscription_id),count(*),count(*) FILTER(WHERE da.status IN ('accepted','delivered')),count(*) FILTER(WHERE da.status='delivered'),count(*) FILTER(WHERE da.status IN ('failed','throttled','unknown')),count(*) FILTER(WHERE da.status='invalid_token'),0,0,0,0 FROM notifications n JOIN delivery_attempts da ON da.notification_id=n.id JOIN push_subscriptions ps ON ps.id=da.push_subscription_id WHERE n.id=$1 GROUP BY n.organization_id,n.id,ps.platform ON CONFLICT(organization_id,notification_id,metric_date,platform) DO UPDATE SET targeted_count=EXCLUDED.targeted_count,attempted_count=EXCLUDED.attempted_count,accepted_count=EXCLUDED.accepted_count,delivered_count=EXCLUDED.delivered_count,failed_count=EXCLUDED.failed_count,invalid_count=EXCLUDED.invalid_count,updated_at=now()`,
       [notificationId],
     );
   }
@@ -777,15 +888,29 @@ export class EngineRuntime {
     this.queues = new QueueRegistry(config.redisUrl);
     this.outbox = new OutboxPublisher(this.pool, this.queues);
     this.scheduler = new Scheduler(this.pool);
-    this.resolver = new AudienceResolver(this.pool, config.batchSize);
+    this.resolver = new AudienceResolver(
+      this.pool,
+      config.batchSize,
+      config.recipientVarianceAbsolute,
+      config.recipientVariancePercent,
+    );
     this.delivery = new DeliveryProcessor(
       this.pool,
-      { fcm: new MockPushProvider('fcm'), web_push: new MockPushProvider('web_push') },
+      {
+        fcm: new MockPushProvider('fcm', config.mockScenarioDefault),
+        web_push: new MockPushProvider('web_push', config.mockScenarioDefault),
+      },
       config.maxAttempts,
+      {
+        failurePercent: config.circuitFailurePercent,
+        minSamples: config.circuitMinSamples,
+        consecutiveFailures: config.circuitConsecutiveFailures,
+      },
+      config.retryBackoffMs,
     );
     this.testSend = new TestSendProcessor(this.pool, {
-      fcm: new MockPushProvider('fcm'),
-      web_push: new MockPushProvider('web_push'),
+      fcm: new MockPushProvider('fcm', config.mockScenarioDefault),
+      web_push: new MockPushProvider('web_push', config.mockScenarioDefault),
     });
     this.finalizer = new Finalizer(this.pool);
     this.metrics = new MetricsAggregator(this.pool);

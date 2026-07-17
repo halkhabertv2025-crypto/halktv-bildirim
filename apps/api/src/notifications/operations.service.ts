@@ -50,14 +50,6 @@ export class OperationsService implements OnModuleDestroy {
       );
       const item = result.rows[0];
       if (!item) throw new NotificationError('NOT_FOUND', 404, 'Dead-letter item was not found.');
-      const queue = this.queues.find((candidate) => candidate.name === 'deadletter.recovery');
-      if (!queue)
-        throw new NotificationError(
-          'DEPENDENCY_UNAVAILABLE',
-          503,
-          'Recovery queue is unavailable.',
-        );
-      await queue.add('recover', { deadLetterId: id }, { jobId: `deadletter-${id}` });
       const userId = actor.actorType === 'user' ? actor.userId : null;
       await client.query(
         `UPDATE dead_letter_items SET resolved_at=now(),resolved_by_user_id=$2,resolution_note=$3 WHERE id=$1`,
@@ -76,6 +68,12 @@ export class OperationsService implements OnModuleDestroy {
           metadata.userAgent,
           JSON.stringify({ reason: reason ?? 'Requeued' }),
         ],
+      );
+      await client.query(
+        `INSERT INTO outbox_events
+          (organization_id,aggregate_type,aggregate_id,event_type,payload)
+         VALUES($1,'dead_letter_item',$2,'deadletter.recovery_requested',$3::jsonb)`,
+        [actor.organizationId, id, JSON.stringify({ deadLetterId: id })],
       );
       return { id, status: 'requeued' };
     });

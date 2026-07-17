@@ -29,17 +29,34 @@ describe('MockPushProvider', () => {
     });
   });
 
+  it('supports a configured deterministic default scenario', async () => {
+    const result = await new MockPushProvider('fcm', 'timeout').sendBatch({
+      notificationId: 'notification',
+      message: { title: 'title', body: 'body', ttlSeconds: 60 },
+      recipients: [{ subscriptionId: 'default-scenario' }],
+    });
+    expect(result.results[0]?.code).toBe('MOCK_TIMEOUT');
+    expect(retryDelayMs(3, undefined, [0, 10, 20])).toBe(20);
+  });
+
   it('covers deterministic transient and permanent provider outcomes', async () => {
     const result = await new MockPushProvider('web_push').sendBatch({
       notificationId: 'fake-notification',
       message: { title: 'Test', body: 'Dry run', ttlSeconds: 60 },
       recipients: [
+        { subscriptionId: 'delivered', scenario: 'delivered' },
         { subscriptionId: 'throttle', scenario: 'throttled' },
         { subscriptionId: 'down', scenario: 'unavailable' },
         { subscriptionId: 'bad', scenario: 'permanent_payload_error' },
       ],
     });
     expect(result.results).toEqual([
+      {
+        subscriptionId: 'delivered',
+        status: 'delivered',
+        retryable: false,
+        code: 'MOCK_DELIVERED',
+      },
       {
         subscriptionId: 'throttle',
         status: 'throttled',

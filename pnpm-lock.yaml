@@ -121,6 +121,9 @@ importers:
       '@nestjs/cli':
         specifier: ^11.0.14
         version: 11.0.24(@types/node@24.13.3)(esbuild@0.28.1)(prettier@3.9.5)
+      '@pulse/worker':
+        specifier: workspace:*
+        version: link:../worker
       '@types/node':
         specifier: ^24.10.4
         version: 24.13.3

@@ -1,9 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { canTransition, NOTIFICATION_PRIORITY, type NotificationStatus } from '@pulse/shared';
 import type { PoolClient, QueryResultRow } from 'pg';
 import { z } from 'zod';
-import type { PermissionContext, RequestMetadata } from '../auth/auth.types.js';
+import {
+  APP_CONFIG,
+  type AuthConfig,
+  type PermissionContext,
+  type RequestMetadata,
+} from '../auth/auth.types.js';
 import { DatabaseService } from '../auth/database.service.js';
 import {
   decodeCursor,
@@ -64,7 +69,10 @@ function requiredRow<Row>(row: Row | undefined, message = 'Database write return
 
 @Injectable()
 export class NotificationService {
-  public constructor(private readonly database: DatabaseService) {}
+  public constructor(
+    private readonly database: DatabaseService,
+    @Inject(APP_CONFIG) private readonly config: AuthConfig,
+  ) {}
 
   public async create(
     body: unknown,
@@ -203,7 +211,7 @@ export class NotificationService {
     };
   }
 
-  public async get(id: string, actor: PermissionContext) {
+  public async get(id: string, actor: PermissionContext): Promise<Record<string, unknown>> {
     const result = await this.database.query<NotificationRow>(
       `SELECT n.*, COALESCE(jsonb_agg(to_jsonb(t)) FILTER (WHERE t.id IS NOT NULL),'[]') AS targets
          FROM notifications n LEFT JOIN notification_targets t ON t.notification_id=n.id
@@ -212,7 +220,19 @@ export class NotificationService {
     );
     if (!result.rows[0])
       throw new NotificationError('NOT_FOUND', 404, 'Notification was not found.');
-    return this.present(result.rows[0]);
+    const metrics = await this.database.query(
+      `SELECT metric_date,platform,targeted_count,attempted_count,accepted_count,
+              delivered_count,failed_count,invalid_count,opened_count,clicked_count,
+              unique_opened_count,unique_clicked_count
+         FROM notification_metrics_daily
+        WHERE notification_id=$1 AND organization_id=$2
+        ORDER BY metric_date DESC,platform`,
+      [id, actor.organizationId],
+    );
+    return {
+      ...this.present(result.rows[0]),
+      metrics: metrics.rows.map((row) => this.present(row)),
+    };
   }
 
   public async update(
@@ -404,7 +424,7 @@ export class NotificationService {
   public async duplicate(id: string, context: RequestContext) {
     const original = await this.get(id, context.actor);
     const targets = Array.isArray(original.targets)
-      ? original.targets.flatMap((value): NotificationTargetInput[] => {
+      ? original.targets.flatMap((value: unknown): NotificationTargetInput[] => {
           if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
           const target = value as Readonly<Record<string, unknown>>;
           const type = target.target_type;
@@ -514,7 +534,11 @@ export class NotificationService {
       const actual = await this.countAudience(client, id, context.actor.organizationId);
       if (
         Math.abs(parsed.expectedRecipientCount - actual) >
-        Math.max(1000, parsed.expectedRecipientCount * 0.02)
+        Math.max(
+          this.config.NOTIFICATION_RECIPIENT_VARIANCE_ABSOLUTE,
+          parsed.expectedRecipientCount *
+            (this.config.NOTIFICATION_RECIPIENT_VARIANCE_PERCENT / 100),
+        )
       )
         throw new NotificationError(
           'RECIPIENT_COUNT_CHANGED',
@@ -756,7 +780,7 @@ export class NotificationService {
       ],
     );
   }
-  private present(row: NotificationRow & Record<string, unknown>): Record<string, unknown> {
+  private present(row: Readonly<Record<string, unknown>>): Record<string, unknown> {
     const output: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(row)) {
       output[key.replace(/_([a-z])/gu, (_match: string, letter: string) => letter.toUpperCase())] =

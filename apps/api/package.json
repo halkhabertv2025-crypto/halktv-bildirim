@@ -33,6 +33,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@pulse/worker": "workspace:*",
     "@nestjs/cli": "^11.0.14",
     "@types/node": "^24.10.4",
     "@types/pg": "^8.20.0",

@@ -16,6 +16,12 @@ const environmentSchema = z
     NOTIFICATION_RESOLVE_CONCURRENCY: positiveInteger(4, 100),
     NOTIFICATION_DELIVERY_CONCURRENCY: positiveInteger(8, 500),
     NOTIFICATION_MAX_ATTEMPTS: positiveInteger(5, 20),
+    NOTIFICATION_RETRY_BACKOFF_MS: z
+      .string()
+      .regex(/^\d+(,\d+)*$/u)
+      .default('0,5000,30000,120000,600000')
+      .transform((value) => value.split(',').map(Number))
+      .pipe(z.array(z.number().int().nonnegative()).min(1).max(20)),
     NOTIFICATION_BATCH_SIZE: positiveInteger(500, 500),
     NOTIFICATION_SCHEDULER_INTERVAL_MS: positiveInteger(60_000, 300_000),
     NOTIFICATION_RECIPIENT_VARIANCE_PERCENT: z.coerce.number().min(0).max(100).default(2),
@@ -23,6 +29,17 @@ const environmentSchema = z
     PROVIDER_CIRCUIT_FAILURE_PERCENT: z.coerce.number().min(1).max(100).default(50),
     PROVIDER_CIRCUIT_MIN_SAMPLES: positiveInteger(100, 10_000),
     PROVIDER_CIRCUIT_CONSECUTIVE_FAILURES: positiveInteger(20, 1000),
+    MOCK_PROVIDER_DEFAULT_SCENARIO: z
+      .enum([
+        'success',
+        'delivered',
+        'invalid_token',
+        'throttled',
+        'timeout',
+        'unavailable',
+        'permanent_payload_error',
+      ])
+      .default('success'),
     JWT_ISSUER: z.string().min(1),
     JWT_AUDIENCE: z.string().min(1),
     JWT_KEY_ID: z.string().min(1),

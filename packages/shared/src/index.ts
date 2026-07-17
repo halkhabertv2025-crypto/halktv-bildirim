@@ -1,7 +1,14 @@
 export type ProviderKind = 'fcm' | 'web_push';
 export type MockScenario =
-  'success' | 'invalid_token' | 'throttled' | 'timeout' | 'unavailable' | 'permanent_payload_error';
-export type DeliveryStatus = 'accepted' | 'invalid_token' | 'throttled' | 'failed' | 'unknown';
+  | 'success'
+  | 'delivered'
+  | 'invalid_token'
+  | 'throttled'
+  | 'timeout'
+  | 'unavailable'
+  | 'permanent_payload_error';
+export type DeliveryStatus =
+  'accepted' | 'delivered' | 'invalid_token' | 'throttled' | 'failed' | 'unknown';
 
 export const NOTIFICATION_QUEUES = [
   'notification.resolve',
@@ -47,28 +54,47 @@ export function canTransition(from: NotificationStatus, to: NotificationStatus):
   return transitions[from].includes(to);
 }
 
-export function retryDelayMs(attempt: number, retryAfterMs?: number): number {
+export function retryDelayMs(
+  attempt: number,
+  retryAfterMs?: number,
+  backoffMs: readonly number[] = [0, 5_000, 30_000, 120_000, 600_000],
+): number {
   if (retryAfterMs !== undefined) return Math.max(0, retryAfterMs);
-  return [0, 5_000, 30_000, 120_000, 600_000][Math.min(Math.max(attempt - 1, 0), 4)] ?? 600_000;
+  const last = backoffMs.at(-1) ?? 600_000;
+  return backoffMs[Math.min(Math.max(attempt - 1, 0), backoffMs.length - 1)] ?? last;
 }
 
-export function exceedsRecipientVariance(expected: number, actual: number): boolean {
-  return Math.abs(expected - actual) > Math.max(1000, expected * 0.02);
+export function exceedsRecipientVariance(
+  expected: number,
+  actual: number,
+  absoluteThreshold = 1000,
+  percentageThreshold = 2,
+): boolean {
+  return (
+    Math.abs(expected - actual) >
+    Math.max(absoluteThreshold, expected * (percentageThreshold / 100))
+  );
 }
 
 export class CircuitBreaker {
   private samples: boolean[] = [];
   private consecutiveFailures = 0;
+  public constructor(
+    private readonly consecutiveFailureLimit = 20,
+    private readonly minimumSamples = 100,
+    private readonly failureRatio = 0.5,
+  ) {}
   public record(success: boolean): void {
     this.samples.push(success);
-    if (this.samples.length > 100) this.samples.shift();
+    if (this.samples.length > this.minimumSamples) this.samples.shift();
     this.consecutiveFailures = success ? 0 : this.consecutiveFailures + 1;
   }
   public isOpen(): boolean {
     const failures = this.samples.filter((success) => !success).length;
     return (
-      this.consecutiveFailures >= 20 ||
-      (this.samples.length >= 100 && failures / this.samples.length >= 0.5)
+      this.consecutiveFailures >= this.consecutiveFailureLimit ||
+      (this.samples.length >= this.minimumSamples &&
+        failures / this.samples.length >= this.failureRatio)
     );
   }
 }
@@ -110,10 +136,20 @@ export interface PushProvider {
 }
 
 export class MockPushProvider implements PushProvider {
-  public constructor(private readonly provider: ProviderKind) {}
+  public constructor(
+    private readonly provider: ProviderKind,
+    private readonly defaultScenario: MockScenario = 'success',
+  ) {}
   public sendBatch(input: SendBatchInput): Promise<SendBatchResult> {
     const results = input.recipients.map((recipient): SendResult => {
-      switch (recipient.scenario ?? 'success') {
+      switch (recipient.scenario ?? this.defaultScenario) {
+        case 'delivered':
+          return {
+            subscriptionId: recipient.subscriptionId,
+            status: 'delivered',
+            retryable: false,
+            code: 'MOCK_DELIVERED',
+          };
         case 'invalid_token':
           return {
             subscriptionId: recipient.subscriptionId,
