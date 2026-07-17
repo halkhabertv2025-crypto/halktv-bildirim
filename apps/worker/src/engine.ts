@@ -3,9 +3,12 @@ import { Queue, Worker, type Job } from 'bullmq';
 import {
   CircuitBreaker,
   exceedsRecipientVariance,
+  finalNotificationStatus,
+  isNotificationExpired,
   MockPushProvider,
   NOTIFICATION_PRIORITY,
   NOTIFICATION_QUEUES,
+  notificationBatchChecksum,
   retryDelayMs,
   type NotificationQueue,
   type MockScenario,
@@ -249,14 +252,10 @@ export class AudienceResolver {
           const platform = firstRecipient.platform;
           batchNumbers[platform] += 1;
           const batchNumber = batchNumbers[platform];
-          const checksum = createHash('sha256')
-            .update(
-              `${notificationId}:${rows
-                .map((row) => row.id)
-                .sort()
-                .join(',')}:1`,
-            )
-            .digest('hex');
+          const checksum = notificationBatchChecksum(
+            notificationId,
+            rows.map((row) => row.id),
+          );
           const batch = await client.query<{ id: string }>(
             `INSERT INTO delivery_batches(notification_id,provider_config_id,platform,batch_number,recipient_count,status,checksum) VALUES($1,$2,$3,$4,$5,'pending',$6) ON CONFLICT(notification_id,platform,batch_number) DO UPDATE SET checksum=EXCLUDED.checksum WHERE delivery_batches.status IN ('failed','cancelled') RETURNING id`,
             [
@@ -506,7 +505,7 @@ export class DeliveryProcessor {
       batch.platform,
       batch.checksum,
     );
-    if (note.queued_at && note.queued_at.getTime() + note.ttl_seconds * 1000 <= Date.now()) {
+    if (isNotificationExpired(note.queued_at, note.ttl_seconds)) {
       for (const recipient of recipients) {
         const attempts = await this.pool.query<{ next: string }>(
           `SELECT (COALESCE(max(attempt_number),0)+1)::text AS next FROM delivery_attempts
@@ -600,6 +599,33 @@ export class DeliveryProcessor {
         ['accepted', 'delivered', 'invalid_token'].includes(delivery.status),
       );
       retry ||= delivery.retryable && number < this.maxAttempts;
+      if (delivery.retryable && number >= this.maxAttempts) {
+        const jobKey = `delivery:${batch.notification_id}:${delivery.subscriptionId}`;
+        await this.pool.query(
+          `INSERT INTO dead_letter_items
+            (organization_id,source_queue,job_name,job_key,payload,error_code,error_message,
+             attempts,failed_at)
+           SELECT $1,$2,'delivery.retry_exhausted',$3::varchar,$4::jsonb,$5,
+                  'Mock delivery exhausted configured retry attempts',$6,now()
+            WHERE NOT EXISTS(
+              SELECT 1 FROM dead_letter_items
+               WHERE organization_id=$1 AND job_key=$3::varchar AND resolved_at IS NULL)`,
+          [
+            note.organization_id,
+            providerKind === 'web_push'
+              ? 'notification.deliver.webpush'
+              : 'notification.deliver.fcm',
+            jobKey,
+            JSON.stringify({
+              notificationId: batch.notification_id,
+              batchId,
+              subscriptionId: delivery.subscriptionId,
+            }),
+            delivery.code,
+            number,
+          ],
+        );
+      }
       if (delivery.retryAfterMs !== undefined)
         retryAfterMs = Math.max(retryAfterMs ?? 0, delivery.retryAfterMs);
     }
@@ -699,9 +725,10 @@ export class DeliveryProcessor {
         ORDER BY ps.id`,
       [notificationId, providerConfigId, platform, checksum, organizationId],
     );
-    const candidate = createHash('sha256')
-      .update(`${notificationId}:${members.rows.map((row) => row.id).join(',')}:1`)
-      .digest('hex');
+    const candidate = notificationBatchChecksum(
+      notificationId,
+      members.rows.map((row) => row.id),
+    );
     if (candidate !== checksum) throw new Error('Delivery batch recipient checksum mismatch.');
     return members.rows.filter(
       (row) =>
@@ -817,12 +844,7 @@ export class Finalizer {
       const total = Number(row.total);
       const success = Number(row.success);
       const failed = Number(row.failed);
-      const status =
-        success > 0 && failed > 0
-          ? 'partially_failed'
-          : success > 0 || total === 0
-            ? 'completed'
-            : 'failed';
+      const status = finalNotificationStatus(success, failed, total);
       await client.query(
         `UPDATE notifications SET status=$2,send_completed_at=now(),updated_at=now() WHERE id=$1 AND status='sending'`,
         [notificationId, status],

@@ -149,7 +149,9 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  await app.close();
+  // Setup may fail before Nest assigns the application; cleanup must remain safe.
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+  if (app) await app.close();
   await runtime.close();
   await pool.query('DELETE FROM notification_metrics_daily WHERE organization_id=$1', [
     organizationId,

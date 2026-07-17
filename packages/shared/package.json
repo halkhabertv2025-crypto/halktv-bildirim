@@ -14,5 +14,8 @@
     "lint": "eslint src test",
     "test": "vitest run --config ../../vitest.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.4"
   }
 }

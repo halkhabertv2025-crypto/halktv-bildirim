@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { EngineRuntime } from '../src/engine.js';
+import { AudienceResolver, EngineRuntime } from '../src/engine.js';
 
 describe('worker PostgreSQL and BullMQ integration', () => {
   const databaseUrl =
@@ -84,6 +84,197 @@ describe('worker PostgreSQL and BullMQ integration', () => {
       [notificationId],
     );
     expect(result.rows[0]).toMatchObject({ status: 'queued', jobs: '1', audits: '1', events: '1' });
+  });
+
+  it('streams and deduplicates every documented audience target with exclusions', async () => {
+    const orgId = randomUUID();
+    const creatorId = randomUUID();
+    const fcmId = randomUUID();
+    const webPushId = randomUUID();
+    const stagingFcmId = randomUUID();
+    const externalUserId = randomUUID();
+    const topicId = randomUUID();
+    const segmentId = randomUUID();
+    await pool.query(
+      `INSERT INTO organizations(id,name,slug,status)
+       VALUES($1,'Audience Resolver Test',$2,'active')`,
+      [orgId, `resolver-${orgId}`],
+    );
+    await pool.query(
+      `INSERT INTO users(id,organization_id,email,display_name,status,email_verified_at)
+       VALUES($1,$2,$3,'Resolver creator','active',now())`,
+      [creatorId, orgId, `${creatorId}@example.test`],
+    );
+    for (const [id, provider, environment] of [
+      [fcmId, 'fcm', 'development'],
+      [webPushId, 'web_push', 'development'],
+      [stagingFcmId, 'fcm', 'staging'],
+    ] as const) {
+      await pool.query(
+        `INSERT INTO provider_configs
+          (id,organization_id,provider,name,environment,enabled,project_identifier,config)
+         VALUES($1,$2,$3,$4,$5,true,$6,'{}'::jsonb)`,
+        [id, orgId, provider, `${provider}-${environment}`, environment, `mock-${id}`],
+      );
+    }
+    await pool.query(
+      `INSERT INTO external_users(id,organization_id,external_id)
+       VALUES($1,$2,$3)`,
+      [externalUserId, orgId, `external-${externalUserId}`],
+    );
+    await pool.query(
+      `INSERT INTO topics(id,organization_id,name,slug)
+       VALUES($1,$2,'Breaking news','breaking-news')`,
+      [topicId, orgId],
+    );
+    await pool.query(
+      `INSERT INTO segments(id,organization_id,name,slug,rule_tree,created_by_user_id)
+       VALUES($1,$2,'Android breaking','android-breaking',$3::jsonb,$4)`,
+      [
+        segmentId,
+        orgId,
+        JSON.stringify({
+          version: 1,
+          operator: 'and',
+          rules: [
+            { field: 'platform', operator: 'in', value: ['android'] },
+            { field: 'topic', operator: 'contains', value: 'breaking-news' },
+          ],
+        }),
+        creatorId,
+      ],
+    );
+
+    const addSubscription = async (
+      platform: 'web' | 'android' | 'ios',
+      providerConfigId: string,
+      externalId: string | null = null,
+      status: 'active' | 'invalid' = 'active',
+    ) => {
+      const deviceId = randomUUID();
+      const subscriptionId = randomUUID();
+      await pool.query(
+        `INSERT INTO devices
+          (id,organization_id,external_user_id,platform,environment,installation_id)
+         VALUES($1,$2,$3,$4,'development',$5)`,
+        [deviceId, orgId, externalId, platform, `resolver-${deviceId}`],
+      );
+      if (platform === 'web')
+        await pool.query(
+          `INSERT INTO push_subscriptions
+            (id,organization_id,device_id,provider_config_id,platform,status,endpoint,
+             endpoint_fingerprint,p256dh_key,auth_key)
+           VALUES($1,$2,$3,$4,'web',$5,$6,$7,'test-p256dh','test-auth')`,
+          [
+            subscriptionId,
+            orgId,
+            deviceId,
+            providerConfigId,
+            status,
+            `https://push.example.test/${subscriptionId}`,
+            createHash('sha256').update(subscriptionId).digest('hex'),
+          ],
+        );
+      else
+        await pool.query(
+          `INSERT INTO push_subscriptions
+            (id,organization_id,device_id,provider_config_id,platform,status,
+             token_ciphertext,token_fingerprint)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [
+            subscriptionId,
+            orgId,
+            deviceId,
+            providerConfigId,
+            platform,
+            status,
+            Buffer.from(`ciphertext-${subscriptionId}`),
+            createHash('sha256').update(subscriptionId).digest('hex'),
+          ],
+        );
+      return { deviceId, subscriptionId };
+    };
+    const topicDevice = await addSubscription('android', fcmId, externalUserId);
+    const otherAndroid = await addSubscription('android', fcmId);
+    await addSubscription('ios', fcmId);
+    await addSubscription('web', webPushId);
+    await addSubscription('android', fcmId, null, 'invalid');
+    await addSubscription('android', stagingFcmId);
+    await pool.query(
+      `INSERT INTO device_topics(device_id,topic_id,source,subscribed_at)
+       VALUES($1,$2,'test',now())`,
+      [topicDevice.deviceId, topicId],
+    );
+    await pool.query(
+      `INSERT INTO notification_test_recipients
+        (organization_id,name,device_id,created_by_user_id)
+       VALUES($1,'internal',$2,$3)`,
+      [orgId, topicDevice.deviceId, creatorId],
+    );
+
+    interface TargetFixture {
+      readonly type: string;
+      readonly include?: boolean;
+      readonly platform?: string;
+      readonly topicId?: string;
+      readonly segmentId?: string;
+      readonly deviceId?: string;
+      readonly externalUserId?: string;
+      readonly value?: Readonly<Record<string, string>>;
+    }
+    const resolver = new AudienceResolver(pool, 2);
+    const resolveTargets = async (targets: readonly TargetFixture[]) => {
+      const notificationId = randomUUID();
+      await pool.query(
+        `INSERT INTO notifications
+          (id,organization_id,status,priority,title,body,ttl_seconds,created_by_user_id,
+           queued_at,expected_recipient_count)
+         VALUES($1,$2,'queued','normal','Audience fixture','Mock only',60,$3,now(),4)`,
+        [notificationId, orgId, creatorId],
+      );
+      for (const target of targets)
+        await pool.query(
+          `INSERT INTO notification_targets
+            (notification_id,target_type,include,platform,topic_id,segment_id,device_id,
+             external_user_id,value)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`,
+          [
+            notificationId,
+            target.type,
+            target.include ?? true,
+            target.platform ?? null,
+            target.topicId ?? null,
+            target.segmentId ?? null,
+            target.deviceId ?? null,
+            target.externalUserId ?? null,
+            target.value ? JSON.stringify(target.value) : null,
+          ],
+        );
+      await pool.query(
+        `INSERT INTO notification_jobs
+          (notification_id,organization_id,job_type,status,priority,scheduled_for)
+         VALUES($1,$2,'resolve','pending',50,now())`,
+        [notificationId, orgId],
+      );
+      return resolver.resolve(notificationId);
+    };
+
+    expect(await resolveTargets([{ type: 'all' }])).toBe(4);
+    expect(await resolveTargets([{ type: 'platform', platform: 'web' }])).toBe(1);
+    expect(await resolveTargets([{ type: 'topic', topicId }])).toBe(1);
+    expect(await resolveTargets([{ type: 'segment', segmentId }])).toBe(1);
+    expect(await resolveTargets([{ type: 'device', deviceId: otherAndroid.deviceId }])).toBe(1);
+    expect(await resolveTargets([{ type: 'external_user', externalUserId }])).toBe(1);
+    expect(await resolveTargets([{ type: 'test_group', value: { name: 'internal' } }])).toBe(1);
+    expect(
+      await resolveTargets([{ type: 'all' }, { type: 'device', deviceId: topicDevice.deviceId }]),
+    ).toBe(4);
+    expect(
+      await resolveTargets([
+        { type: 'all' },
+        { type: 'device', include: false, deviceId: otherAndroid.deviceId },
+      ]),
+    ).toBe(3);
   });
 
   it('persists exact batch membership and processes a mock delivery idempotently', async () => {
@@ -175,13 +366,46 @@ describe('worker PostgreSQL and BullMQ integration', () => {
     ).toBe('1');
   });
 
-  it('returns a materially changed audience for renewed recipient confirmation', async () => {
+  it('cleans invalid subscriptions, honors Retry-After and dead-letters exhausted timeouts', async () => {
+    const provider = await pool.query<{ id: string }>(
+      `SELECT id FROM provider_configs
+        WHERE organization_id=$1 AND provider='fcm' AND environment='development'
+          AND deleted_at IS NULL`,
+      [organizationId],
+    );
+    const providerConfigId = String(provider.rows[0]?.id);
+    const scenarioSubscriptions: Record<string, string> = {};
+    for (const scenario of ['invalid_token', 'throttled', 'timeout'] as const) {
+      const deviceId = randomUUID();
+      const subscriptionId = randomUUID();
+      scenarioSubscriptions[scenario] = subscriptionId;
+      const prefix = createHash('sha256').update(`mock:${scenario}`).digest('hex').slice(0, 8);
+      await pool.query(
+        `INSERT INTO devices(id,organization_id,platform,environment,installation_id)
+         VALUES($1,$2,'android','development',$3)`,
+        [deviceId, organizationId, `scenario-${scenario}-${deviceId}`],
+      );
+      await pool.query(
+        `INSERT INTO push_subscriptions
+          (id,organization_id,device_id,provider_config_id,platform,status,
+           token_ciphertext,token_fingerprint)
+         VALUES($1,$2,$3,$4,'android','active',$5,$6)`,
+        [
+          subscriptionId,
+          organizationId,
+          deviceId,
+          providerConfigId,
+          Buffer.from(`ciphertext-${scenario}`),
+          `${prefix}${'0'.repeat(56)}`,
+        ],
+      );
+    }
     const notificationId = randomUUID();
     await pool.query(
       `INSERT INTO notifications
         (id,organization_id,status,priority,title,body,ttl_seconds,created_by_user_id,
          queued_at,expected_recipient_count)
-       VALUES($1,$2,'queued','normal','Audience changed','Mock only',60,$3,now(),1002)`,
+       VALUES($1,$2,'queued','normal','Retry scenarios','Mock only',60,$3,now(),4)`,
       [notificationId, organizationId, userId],
     );
     await pool.query(
@@ -195,8 +419,75 @@ describe('worker PostgreSQL and BullMQ integration', () => {
        VALUES($1,$2,'resolve','pending',50,now())`,
       [notificationId, organizationId],
     );
+    expect(await runtime.resolver.resolve(notificationId)).toBe(4);
+    const batch = await pool.query<{ id: string }>(
+      'SELECT id FROM delivery_batches WHERE notification_id=$1',
+      [notificationId],
+    );
+    const batchId = String(batch.rows[0]?.id);
+    for (let attempt = 0; attempt < 5; attempt += 1) await runtime.delivery.deliver(batchId);
 
-    expect(await runtime.resolver.resolve(notificationId)).toBe(1);
+    const invalid = await pool.query<{ status: string; invalid_reason: string | null }>(
+      'SELECT status,invalid_reason FROM push_subscriptions WHERE id=$1',
+      [scenarioSubscriptions.invalid_token],
+    );
+    expect(invalid.rows[0]).toMatchObject({
+      status: 'invalid',
+      invalid_reason: 'MOCK_INVALID_TOKEN',
+    });
+    const result = await pool.query<{
+      attempts: string;
+      dead_letters: string;
+      retry_after: string | null;
+      batch_status: string;
+    }>(
+      `SELECT
+        (SELECT count(*)::text FROM delivery_attempts WHERE notification_id=$1) attempts,
+        (SELECT count(*)::text FROM dead_letter_items
+          WHERE organization_id=$2 AND payload->>'notificationId'=$1::text) dead_letters,
+        (SELECT payload->>'delayMs' FROM outbox_events
+          WHERE aggregate_id=$3 AND event_type='delivery.batch.retry'
+          ORDER BY occurred_at LIMIT 1) retry_after,
+        (SELECT status::text FROM delivery_batches WHERE id=$3) batch_status`,
+      [notificationId, organizationId, batchId],
+    );
+    expect(result.rows[0]).toMatchObject({
+      attempts: '12',
+      dead_letters: '2',
+      retry_after: '30000',
+      batch_status: 'completed',
+    });
+    expect(await runtime.finalizer.finalize(notificationId)).toBe('partially_failed');
+  });
+
+  it('returns a materially changed audience for renewed recipient confirmation', async () => {
+    const notificationId = randomUUID();
+    const active = await pool.query<{ count: string }>(
+      `SELECT count(*)::text AS count FROM push_subscriptions
+        WHERE organization_id=$1 AND status='active' AND deleted_at IS NULL`,
+      [organizationId],
+    );
+    const activeCount = Number(active.rows[0]?.count ?? 0);
+    await pool.query(
+      `INSERT INTO notifications
+        (id,organization_id,status,priority,title,body,ttl_seconds,created_by_user_id,
+         queued_at,expected_recipient_count)
+       VALUES($1,$2,'queued','normal','Audience changed','Mock only',60,$3,now(),$4)`,
+      [notificationId, organizationId, userId, activeCount + 1001],
+    );
+    await pool.query(
+      `INSERT INTO notification_targets(notification_id,target_type,include)
+       VALUES($1,'all',true)`,
+      [notificationId],
+    );
+    await pool.query(
+      `INSERT INTO notification_jobs
+        (notification_id,organization_id,job_type,status,priority,scheduled_for)
+       VALUES($1,$2,'resolve','pending',50,now())`,
+      [notificationId, organizationId],
+    );
+
+    expect(await runtime.resolver.resolve(notificationId)).toBe(activeCount);
     const result = await pool.query<{
       status: string;
       final_recipient_count: string;
@@ -216,7 +507,7 @@ describe('worker PostgreSQL and BullMQ integration', () => {
     );
     expect(result.rows[0]).toMatchObject({
       status: 'draft',
-      final_recipient_count: '1',
+      final_recipient_count: String(activeCount),
       batches: '0',
       failed_jobs: '1',
       audits: '1',

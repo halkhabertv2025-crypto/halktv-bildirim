@@ -149,4 +149,40 @@ describe('notification engine integration', () => {
     );
     expect(job.rows[0]?.status).toBe('cancelled');
   });
+
+  it('rejects an approval and schedules a separate notification durably', async () => {
+    const rejectedDraft = await service.create(input(), `create-${randomUUID()}`, context());
+    await service.submitApproval(String(rejectedDraft.id), context());
+    const rejected = await service.decide(
+      String(rejectedDraft.id),
+      false,
+      'Needs revision',
+      context(approverId),
+    );
+    expect(rejected).toMatchObject({ status: 'draft', approvedByUserId: null });
+
+    const scheduledDraft = await service.create(input(), `create-${randomUUID()}`, context());
+    const scheduled = await service.schedule(
+      String(scheduledDraft.id),
+      {
+        expectedRecipientCount: 0,
+        notificationVersion: Number(scheduledDraft.version),
+        scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+      },
+      `schedule-${randomUUID()}`,
+      context(),
+    );
+    expect(scheduled.status).toBe('scheduled');
+    const durable = await setup.query<{ jobs: string; audits: string; events: string }>(
+      `SELECT
+        (SELECT count(*)::text FROM notification_jobs
+          WHERE notification_id=$1 AND job_type='schedule' AND status='pending') jobs,
+        (SELECT count(*)::text FROM audit_logs
+          WHERE resource_id=$1 AND action='notification.scheduled') audits,
+        (SELECT count(*)::text FROM outbox_events
+          WHERE aggregate_id=$1 AND event_type='notification.scheduled') events`,
+      [scheduledDraft.id],
+    );
+    expect(durable.rows[0]).toMatchObject({ jobs: '1', audits: '1', events: '1' });
+  });
 });

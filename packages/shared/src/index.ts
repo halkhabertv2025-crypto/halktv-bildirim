@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export type ProviderKind = 'fcm' | 'web_push';
 export type MockScenario =
   | 'success'
@@ -74,6 +76,36 @@ export function exceedsRecipientVariance(
     Math.abs(expected - actual) >
     Math.max(absoluteThreshold, expected * (percentageThreshold / 100))
   );
+}
+
+export function notificationBatchChecksum(
+  notificationId: string,
+  subscriptionIds: readonly string[],
+  version = 1,
+): string {
+  return createHash('sha256')
+    .update(
+      `${notificationId}:${[...new Set(subscriptionIds)].sort().join(',')}:${String(version)}`,
+    )
+    .digest('hex');
+}
+
+export function isNotificationExpired(
+  queuedAt: Date | null,
+  ttlSeconds: number,
+  nowMs = Date.now(),
+): boolean {
+  return queuedAt !== null && queuedAt.getTime() + ttlSeconds * 1000 <= nowMs;
+}
+
+export function finalNotificationStatus(
+  acceptedOrDelivered: number,
+  permanentOrExhaustedFailures: number,
+  total: number,
+): 'completed' | 'partially_failed' | 'failed' {
+  if (acceptedOrDelivered > 0 && permanentOrExhaustedFailures > 0) return 'partially_failed';
+  if (acceptedOrDelivered > 0 || total === 0) return 'completed';
+  return 'failed';
 }
 
 export class CircuitBreaker {

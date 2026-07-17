@@ -3,7 +3,10 @@ import {
   canTransition,
   CircuitBreaker,
   exceedsRecipientVariance,
+  finalNotificationStatus,
+  isNotificationExpired,
   MockPushProvider,
+  notificationBatchChecksum,
   retryDelayMs,
 } from '../src/index.js';
 
@@ -88,5 +91,17 @@ describe('notification engine primitives', () => {
     const circuit = new CircuitBreaker();
     for (let index = 0; index < 20; index += 1) circuit.record(false);
     expect(circuit.isOpen()).toBe(true);
+  });
+
+  it('calculates deterministic batch checksums, TTL and all final states', () => {
+    const first = notificationBatchChecksum('notification', ['b', 'a', 'a']);
+    const second = notificationBatchChecksum('notification', ['a', 'b']);
+    expect(first).toBe(second);
+    expect(first).toMatch(/^[0-9a-f]{64}$/u);
+    expect(isNotificationExpired(new Date(1_000), 5, 6_000)).toBe(true);
+    expect(isNotificationExpired(new Date(1_000), 5, 5_999)).toBe(false);
+    expect(finalNotificationStatus(4, 0, 4)).toBe('completed');
+    expect(finalNotificationStatus(3, 1, 4)).toBe('partially_failed');
+    expect(finalNotificationStatus(0, 4, 4)).toBe('failed');
   });
 });
