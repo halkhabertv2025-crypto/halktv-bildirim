@@ -8,6 +8,9 @@ import {
   MockPushProvider,
   notificationBatchChecksum,
   retryDelayMs,
+  SensitiveValueCipher,
+  signNotificationEventToken,
+  verifyNotificationEventToken,
 } from '../src/index.js';
 
 describe('MockPushProvider', () => {
@@ -70,6 +73,27 @@ describe('MockPushProvider', () => {
       { subscriptionId: 'down', status: 'failed', retryable: true, code: 'MOCK_UNAVAILABLE' },
       { subscriptionId: 'bad', status: 'failed', retryable: false, code: 'MOCK_PAYLOAD_INVALID' },
     ]);
+  });
+
+  it('encrypts subscription values and verifies short-lived bound event tokens', async () => {
+    const cipher = new SensitiveValueCipher(Buffer.alloc(32, 4).toString('base64url'));
+    const encrypted = await cipher.encrypt('sensitive-destination');
+    expect(encrypted.toString('utf8')).not.toContain('sensitive-destination');
+    await expect(cipher.decrypt(encrypted)).resolves.toBe('sensitive-destination');
+    const claims = {
+      organizationId: 'organization',
+      notificationId: 'notification',
+      subscriptionId: 'subscription',
+      deviceId: 'device',
+      expiresAt: 200,
+    };
+    const token = signNotificationEventToken(claims, 'test-secret-at-least-32-characters');
+    expect(verifyNotificationEventToken(token, 'test-secret-at-least-32-characters', 100)).toEqual(
+      claims,
+    );
+    expect(() =>
+      verifyNotificationEventToken(token, 'test-secret-at-least-32-characters', 201),
+    ).toThrow();
   });
 });
 

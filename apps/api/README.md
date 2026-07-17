@@ -53,3 +53,14 @@ both carry MFA assurance. Creating and rotating API keys additionally requires a
 Production configuration must use independently generated values for `MFA_ENCRYPTION_KEY`,
 `MFA_RECOVERY_HMAC_SECRET`, and `API_KEY_HMAC_SECRET`. Never reuse JWT, password-pepper, or
 refresh-token material for these values.
+
+## Provider delivery and SDK APIs
+
+Public, rate-limited SDK routes register encrypted mobile/browser subscriptions, reconcile topic
+preferences, return only public VAPID configuration, and accept notification events only with a
+short-lived token bound to the notification, device, subscription, and organization. Administrative
+device, subscription, provider, and provider-health routes remain permission protected.
+
+Provider SDKs are imported only by the worker. The API fingerprints destinations and stores
+subscription values as A256GCM JWE envelopes. Provider tests require a marked test recipient,
+explicit confirmation and audit, and are disabled unless `PROVIDER_TEST_MODE=true`.

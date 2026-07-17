@@ -4,8 +4,10 @@ packages:
 
 allowBuilds:
   '@prisma/engines': true
+  '@firebase/util': true
   argon2: true
   esbuild: true
   msgpackr-extract: true
   prisma: true
+  protobufjs: true
   sharp: true

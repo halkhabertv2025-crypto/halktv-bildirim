@@ -8,11 +8,7 @@ const environmentSchema = z
     NODE_ENV: z.enum(['development', 'test', 'staging', 'production']).default('development'),
     DATABASE_URL: z.url().startsWith('postgresql://'),
     REDIS_URL: z.url().startsWith('redis://'),
-    PUSH_PROVIDER_MODE: z.literal('mock').default('mock'),
-    ALLOW_PRODUCTION_MOCK_PROVIDER: z
-      .enum(['true', 'false'])
-      .default('false')
-      .transform((value) => value === 'true'),
+    PUSH_PROVIDER_MODE: z.enum(['mock', 'real']).default('mock'),
     NOTIFICATION_RESOLVE_CONCURRENCY: positiveInteger(4, 100),
     NOTIFICATION_DELIVERY_CONCURRENCY: positiveInteger(8, 500),
     NOTIFICATION_MAX_ATTEMPTS: positiveInteger(5, 20),
@@ -40,6 +36,39 @@ const environmentSchema = z
         'permanent_payload_error',
       ])
       .default('success'),
+    FIREBASE_PROJECT_ID: z.string().min(1).optional(),
+    FIREBASE_CREDENTIALS_REFERENCE: z.string().min(1).optional(),
+    VAPID_SUBJECT: z.string().min(1).optional(),
+    VAPID_PUBLIC_KEY: z.string().min(1).optional(),
+    VAPID_PRIVATE_KEY_REFERENCE: z.string().min(1).optional(),
+    WEB_PUSH_ALLOWED_ORIGINS: z
+      .string()
+      .default('')
+      .transform((value) =>
+        value
+          .split(',')
+          .map((origin) => origin.trim())
+          .filter(Boolean),
+      )
+      .pipe(z.array(z.url()).max(20)),
+    WEB_PUSH_SERVICE_WORKER_PATH: z.string().startsWith('/').default('/push-service-worker.js'),
+    WEB_PUSH_SERVICE_WORKER_SCOPE: z.string().startsWith('/').default('/'),
+    PROVIDER_TEST_MODE: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((value) => value === 'true'),
+    PROVIDER_MAX_CONCURRENCY: positiveInteger(20, 500),
+    MOBILE_ATTESTATION_MODE: z.enum(['disabled', 'log', 'enforce']).default('disabled'),
+    SUBSCRIPTION_ENCRYPTION_KEY: z
+      .string()
+      .regex(
+        /^[A-Za-z0-9_-]{43}$/u,
+        'SUBSCRIPTION_ENCRYPTION_KEY must be a 32-byte base64url key.',
+      ),
+    NOTIFICATION_EVENT_HMAC_SECRET: z.string().min(32),
+    NOTIFICATION_EVENT_TOKEN_TTL_SECONDS: positiveInteger(86_400, 604_800),
+    SDK_EVENT_RATE_LIMIT_MAX: positiveInteger(120, 10_000),
+    SDK_ORGANIZATION_SLUG: z.string().min(1).max(120).default('pulse-development'),
     JWT_ISSUER: z.string().min(1),
     JWT_AUDIENCE: z.string().min(1),
     JWT_KEY_ID: z.string().min(1),
@@ -113,12 +142,36 @@ const environmentSchema = z
         path: ['AUTH_SECURE_COOKIE'],
       });
     }
-    if (config.NODE_ENV === 'production' && !config.ALLOW_PRODUCTION_MOCK_PROVIDER) {
+    if (config.NODE_ENV === 'production' && config.PUSH_PROVIDER_MODE !== 'real') {
       context.addIssue({
         code: 'custom',
-        message: 'Mock push providers are disabled in production unless explicitly allowed.',
-        path: ['ALLOW_PRODUCTION_MOCK_PROVIDER'],
+        message: 'PUSH_PROVIDER_MODE must be real in production.',
+        path: ['PUSH_PROVIDER_MODE'],
       });
+    }
+    if (config.PUSH_PROVIDER_MODE === 'real') {
+      for (const [field, value] of [
+        ['FIREBASE_PROJECT_ID', config.FIREBASE_PROJECT_ID],
+        ['FIREBASE_CREDENTIALS_REFERENCE', config.FIREBASE_CREDENTIALS_REFERENCE],
+        ['VAPID_SUBJECT', config.VAPID_SUBJECT],
+        ['VAPID_PUBLIC_KEY', config.VAPID_PUBLIC_KEY],
+        ['VAPID_PRIVATE_KEY_REFERENCE', config.VAPID_PRIVATE_KEY_REFERENCE],
+      ] as const) {
+        if (!value) {
+          context.addIssue({
+            code: 'custom',
+            message: `${field} is required in real provider mode.`,
+            path: [field],
+          });
+        }
+      }
+      if (config.WEB_PUSH_ALLOWED_ORIGINS.length === 0) {
+        context.addIssue({
+          code: 'custom',
+          message: 'WEB_PUSH_ALLOWED_ORIGINS is required in real provider mode.',
+          path: ['WEB_PUSH_ALLOWED_ORIGINS'],
+        });
+      }
     }
   });
 

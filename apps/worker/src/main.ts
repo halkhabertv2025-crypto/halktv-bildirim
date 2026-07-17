@@ -33,11 +33,24 @@ export function createRuntime(environment: NodeJS.ProcessEnv = process.env): Eng
   const redisUrl = environment.REDIS_URL;
   if (!databaseUrl || !redisUrl) throw new Error('DATABASE_URL and REDIS_URL are required.');
   if (
-    environment.NODE_ENV === 'production' &&
-    environment.PUSH_PROVIDER_MODE === 'mock' &&
-    environment.ALLOW_PRODUCTION_MOCK_PROVIDER !== 'true'
+    environment.PUSH_PROVIDER_MODE !== undefined &&
+    !['mock', 'real'].includes(environment.PUSH_PROVIDER_MODE)
   )
-    throw new Error('Mock providers are disabled in production.');
+    throw new Error('PUSH_PROVIDER_MODE must be mock or real.');
+  const providerMode: 'mock' | 'real' = environment.PUSH_PROVIDER_MODE === 'real' ? 'real' : 'mock';
+  if (environment.NODE_ENV === 'production' && providerMode !== 'real')
+    throw new Error('Production requires real push provider mode.');
+  if (
+    providerMode === 'real' &&
+    (!environment.SUBSCRIPTION_ENCRYPTION_KEY ||
+      !environment.NOTIFICATION_EVENT_HMAC_SECRET ||
+      !environment.FIREBASE_PROJECT_ID ||
+      !environment.FIREBASE_CREDENTIALS_REFERENCE ||
+      !environment.VAPID_SUBJECT ||
+      !environment.VAPID_PUBLIC_KEY ||
+      !environment.VAPID_PRIVATE_KEY_REFERENCE)
+  )
+    throw new Error('Real push provider configuration is incomplete.');
   const retryBackoffMs = (environment.NOTIFICATION_RETRY_BACKOFF_MS ?? '0,5000,30000,120000,600000')
     .split(',')
     .map(Number);
@@ -58,23 +71,36 @@ export function createRuntime(environment: NodeJS.ProcessEnv = process.env): Eng
     mockScenarioDefault,
     recipientVariancePercent: Number(environment.NOTIFICATION_RECIPIENT_VARIANCE_PERCENT ?? 2),
     recipientVarianceAbsolute: Number(environment.NOTIFICATION_RECIPIENT_VARIANCE_ABSOLUTE ?? 1000),
+    providerMode,
+    providerMaximumConcurrency: Number(environment.PROVIDER_MAX_CONCURRENCY ?? 20),
+    ...(environment.SUBSCRIPTION_ENCRYPTION_KEY
+      ? { subscriptionEncryptionKey: environment.SUBSCRIPTION_ENCRYPTION_KEY }
+      : {}),
+    ...(environment.NOTIFICATION_EVENT_HMAC_SECRET
+      ? { notificationEventHmacSecret: environment.NOTIFICATION_EVENT_HMAC_SECRET }
+      : {}),
+    notificationEventTokenTtlSeconds: Number(
+      environment.NOTIFICATION_EVENT_TOKEN_TTL_SECONDS ?? 86_400,
+    ),
   });
 }
 
 loadEnv({ quiet: true });
 if (process.env.NODE_ENV !== 'test') {
   const runtime = createRuntime();
-  runtime.start();
-  const outboxTimer = setInterval(() => void runtime.outbox.publish(), 1000);
-  const schedulerTimer = setInterval(
-    () => void runtime.scheduler.enqueueDue(),
-    Number(process.env.NOTIFICATION_SCHEDULER_INTERVAL_MS ?? 60_000),
-  );
-  const shutdown = async () => {
-    clearInterval(outboxTimer);
-    clearInterval(schedulerTimer);
-    await runtime.close();
-  };
-  process.once('SIGTERM', () => void shutdown());
-  process.once('SIGINT', () => void shutdown());
+  void runtime.validateProviderConfiguration().then(() => {
+    runtime.start();
+    const outboxTimer = setInterval(() => void runtime.outbox.publish(), 1000);
+    const schedulerTimer = setInterval(
+      () => void runtime.scheduler.enqueueDue(),
+      Number(process.env.NOTIFICATION_SCHEDULER_INTERVAL_MS ?? 60_000),
+    );
+    const shutdown = async () => {
+      clearInterval(outboxTimer);
+      clearInterval(schedulerTimer);
+      await runtime.close();
+    };
+    process.once('SIGTERM', () => void shutdown());
+    process.once('SIGINT', () => void shutdown());
+  });
 }

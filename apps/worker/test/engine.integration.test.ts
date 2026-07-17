@@ -346,14 +346,13 @@ describe('worker PostgreSQL and BullMQ integration', () => {
 
     await runtime.delivery.deliver(String(batchId));
     await runtime.delivery.deliver(String(batchId));
-    expect(
-      (
-        await pool.query<{ count: string }>(
-          'SELECT count(*)::text AS count FROM delivery_attempts WHERE notification_id=$1',
-          [notificationId],
-        )
-      ).rows[0]?.count,
-    ).toBe('1');
+    const attempts = await pool.query<{ count: string; minimum_latency: string | null }>(
+      `SELECT count(*)::text AS count,min(latency_ms)::text AS minimum_latency
+         FROM delivery_attempts WHERE notification_id=$1`,
+      [notificationId],
+    );
+    expect(attempts.rows[0]?.count).toBe('1');
+    expect(Number(attempts.rows[0]?.minimum_latency)).toBeGreaterThanOrEqual(0);
     expect(await runtime.finalizer.finalize(notificationId)).toBe('completed');
     await runtime.metrics.aggregate(notificationId);
     expect(

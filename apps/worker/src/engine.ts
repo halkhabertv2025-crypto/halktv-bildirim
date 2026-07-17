@@ -10,11 +10,18 @@ import {
   NOTIFICATION_QUEUES,
   notificationBatchChecksum,
   retryDelayMs,
+  SensitiveValueCipher,
+  signNotificationEventToken,
   type NotificationQueue,
   type MockScenario,
   type PushProvider,
 } from '@pulse/shared';
 import { Pool } from 'pg';
+import {
+  MountedFileProviderSecretResolver,
+  ProviderAdapterFactory,
+  type ProviderConfigRecord,
+} from './providers.js';
 
 export interface EngineConfig {
   readonly databaseUrl: string;
@@ -30,6 +37,11 @@ export interface EngineConfig {
   readonly mockScenarioDefault: MockScenario;
   readonly recipientVariancePercent: number;
   readonly recipientVarianceAbsolute: number;
+  readonly providerMode?: 'mock' | 'real';
+  readonly providerMaximumConcurrency?: number;
+  readonly subscriptionEncryptionKey?: string;
+  readonly notificationEventHmacSecret?: string;
+  readonly notificationEventTokenTtlSeconds?: number;
 }
 
 function redisConnection(url: string) {
@@ -39,6 +51,18 @@ function redisConnection(url: string) {
     port: Number(parsed.port || 6379),
     password: parsed.password || undefined,
   };
+}
+
+function retryableProviderCode(code: string | null): boolean {
+  if (!code) return false;
+  return (
+    code === 'MOCK_UNAVAILABLE' ||
+    code === 'FCM_NETWORK_OR_UNKNOWN' ||
+    code === 'WEB_PUSH_NETWORK_ERROR' ||
+    code.startsWith('WEB_PUSH_HTTP_5') ||
+    code.includes('UNAVAILABLE') ||
+    code.includes('INTERNAL_ERROR')
+  );
 }
 
 export class QueueRegistry {
@@ -115,6 +139,7 @@ export class OutboxPublisher {
   ): NotificationQueue | null {
     if (eventType === 'notification.queued') return 'notification.resolve';
     if (eventType === 'notification.test_send_requested') return 'notification.resolve';
+    if (eventType === 'provider.test_requested') return 'notification.resolve';
     if (eventType === 'notification.finalize_requested') return 'notification.finalize';
     if (eventType === 'notification.metrics_requested') return 'notification.metrics';
     if (eventType === 'delivery.batch.ready' || eventType === 'delivery.batch.retry')
@@ -454,6 +479,9 @@ export class DeliveryProcessor {
     private readonly maxAttempts = 5,
     circuit = { failurePercent: 50, minSamples: 100, consecutiveFailures: 20 },
     private readonly retryBackoffMs: readonly number[] = [0, 5_000, 30_000, 120_000, 600_000],
+    private readonly providerFactory?: ProviderAdapterFactory,
+    private readonly subscriptionCipher?: SensitiveValueCipher,
+    private readonly eventToken?: { readonly secret: string; readonly ttlSeconds: number },
   ) {
     const createCircuit = () =>
       new CircuitBreaker(
@@ -482,10 +510,23 @@ export class DeliveryProcessor {
       title: string;
       body: string;
       ttl_seconds: number;
+      priority: 'low' | 'normal' | 'high' | 'breaking';
+      image_url: string | null;
+      click_url: string | null;
+      icon_url: string | null;
+      badge_url: string | null;
+      collapse_key: string | null;
+      custom_data: Record<string, unknown>;
+      mutable_content: boolean;
+      content_available: boolean;
+      require_interaction: boolean;
       status: string;
       queued_at: Date | null;
     }>(
-      `SELECT organization_id,title,body,ttl_seconds,status,queued_at FROM notifications WHERE id=$1`,
+      `SELECT organization_id,title,body,ttl_seconds,priority,image_url,click_url,icon_url,
+              badge_url,collapse_key,custom_data,mutable_content,content_available,
+              require_interaction,status,queued_at
+         FROM notifications WHERE id=$1`,
       [batch.notification_id],
     );
     const note = notification.rows[0];
@@ -546,14 +587,82 @@ export class DeliveryProcessor {
       `UPDATE delivery_batches SET status='processing',attempts=attempts+1,started_at=COALESCE(started_at,now()),updated_at=now() WHERE id=$1`,
       [batchId],
     );
-    const result = await this.providers[providerKind].sendBatch({
-      notificationId: batch.notification_id,
-      message: { title: note.title, body: note.body, ttlSeconds: note.ttl_seconds },
-      recipients: recipients.map((row) => {
+    const providerConfig = await this.loadProviderConfig(
+      note.organization_id,
+      batch.provider_config_id,
+      providerKind,
+    );
+    const provider = this.providerFactory
+      ? await this.providerFactory.get(providerConfig, batch.platform)
+      : this.providers[providerKind];
+    const providerRecipients = await Promise.all(
+      recipients.map(async (row) => {
         const scenario = this.scenario(row.token_fingerprint ?? row.endpoint_fingerprint);
-        return scenario ? { subscriptionId: row.id, scenario } : { subscriptionId: row.id };
+        if (!this.subscriptionCipher) {
+          return scenario ? { subscriptionId: row.id, scenario } : { subscriptionId: row.id };
+        }
+        const eventToken = this.eventToken
+          ? signNotificationEventToken(
+              {
+                organizationId: note.organization_id,
+                notificationId: batch.notification_id,
+                subscriptionId: row.id,
+                deviceId: row.device_id,
+                expiresAt: Math.floor(Date.now() / 1000) + this.eventToken.ttlSeconds,
+              },
+              this.eventToken.secret,
+            )
+          : undefined;
+        if (batch.platform === 'web') {
+          if (!row.endpoint || !row.p256dh_key || !row.auth_key) {
+            throw new Error('Encrypted Web Push subscription is incomplete.');
+          }
+          return {
+            subscriptionId: row.id,
+            deviceId: row.device_id,
+            webPush: {
+              endpoint: await this.subscriptionCipher.decrypt(row.endpoint),
+              p256dh: await this.subscriptionCipher.decrypt(row.p256dh_key),
+              auth: await this.subscriptionCipher.decrypt(row.auth_key),
+            },
+            ...(eventToken ? { eventToken } : {}),
+          };
+        }
+        if (!row.token_ciphertext) throw new Error('Encrypted FCM token is missing.');
+        return {
+          subscriptionId: row.id,
+          deviceId: row.device_id,
+          token: await this.subscriptionCipher.decrypt(row.token_ciphertext),
+          ...(eventToken ? { eventToken } : {}),
+        };
       }),
+    );
+    const providerStartedAt = Date.now();
+    const result = await provider.sendBatch({
+      notificationId: batch.notification_id,
+      message: {
+        title: note.title,
+        body: note.body,
+        ttlSeconds: note.ttl_seconds,
+        priority: note.priority,
+        ...(note.image_url ? { imageUrl: note.image_url } : {}),
+        ...(note.click_url ? { clickUrl: note.click_url } : {}),
+        ...(note.icon_url ? { iconUrl: note.icon_url } : {}),
+        ...(note.badge_url ? { badgeUrl: note.badge_url } : {}),
+        ...(note.collapse_key ? { collapseKey: note.collapse_key } : {}),
+        customData: Object.fromEntries(
+          Object.entries(note.custom_data).map(([key, value]) => [
+            key,
+            typeof value === 'string' ? value : JSON.stringify(value),
+          ]),
+        ),
+        mutableContent: note.mutable_content,
+        contentAvailable: note.content_available,
+        requireInteraction: note.require_interaction,
+      },
+      recipients: providerRecipients,
     });
+    const providerLatencyMs = Math.max(0, Date.now() - providerStartedAt);
     let retry = false;
     let retryAfterMs: number | undefined;
     for (const delivery of result.results) {
@@ -565,8 +674,9 @@ export class DeliveryProcessor {
       await this.pool.query(
         `INSERT INTO delivery_attempts
           (organization_id,notification_id,delivery_batch_id,push_subscription_id,
-           attempt_number,provider,status,provider_error_code,attempted_at,accepted_at,delivered_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7::delivery_status,$8,now(),
+           attempt_number,provider,status,provider_message_id,provider_error_code,
+           latency_ms,attempted_at,accepted_at,delivered_at)
+         VALUES($1,$2,$3,$4,$5,$6,$7::delivery_status,$8,$9,$10,now(),
            CASE WHEN $7::delivery_status IN ('accepted','delivered') THEN now() END,
            CASE WHEN $7::delivery_status='delivered' THEN now() END)`,
         [
@@ -577,7 +687,9 @@ export class DeliveryProcessor {
           number,
           providerKind,
           delivery.status,
+          delivery.providerMessageId ?? null,
           delivery.code,
+          providerLatencyMs,
         ],
       );
       if (delivery.status === 'invalid_token')
@@ -595,9 +707,11 @@ export class DeliveryProcessor {
           `UPDATE push_subscriptions SET last_failure_at=now(),failure_count=failure_count+1,updated_at=now() WHERE id=$1`,
           [delivery.subscriptionId],
         );
-      this.circuits[providerKind].record(
-        ['accepted', 'delivered', 'invalid_token'].includes(delivery.status),
-      );
+      if (delivery.configurationFailure) this.circuits[providerKind].open();
+      else
+        this.circuits[providerKind].record(
+          ['accepted', 'delivered', 'invalid_token'].includes(delivery.status),
+        );
       retry ||= delivery.retryable && number < this.maxAttempts;
       if (delivery.retryable && number >= this.maxAttempts) {
         const jobKey = `delivery:${batch.notification_id}:${delivery.subscriptionId}`;
@@ -606,7 +720,7 @@ export class DeliveryProcessor {
             (organization_id,source_queue,job_name,job_key,payload,error_code,error_message,
              attempts,failed_at)
            SELECT $1,$2,'delivery.retry_exhausted',$3::varchar,$4::jsonb,$5,
-                  'Mock delivery exhausted configured retry attempts',$6,now()
+                  'Provider delivery exhausted configured retry attempts',$6,now()
             WHERE NOT EXISTS(
               SELECT 1 FROM dead_letter_items
                WHERE organization_id=$1 AND job_key=$3::varchar AND resolved_at IS NULL)`,
@@ -700,14 +814,20 @@ export class DeliveryProcessor {
   ) {
     const members = await this.pool.query<{
       id: string;
+      device_id: string;
       token_fingerprint: string | null;
+      token_ciphertext: Buffer | null;
+      endpoint: string | null;
       endpoint_fingerprint: string | null;
+      p256dh_key: string | null;
+      auth_key: string | null;
       subscription_status: string;
       subscription_deleted_at: Date | null;
       latest_status: string | null;
       latest_code: string | null;
     }>(
-      `SELECT ps.id,ps.token_fingerprint,ps.endpoint_fingerprint,
+      `SELECT ps.id,ps.device_id,ps.token_fingerprint,ps.token_ciphertext,ps.endpoint,
+              ps.endpoint_fingerprint,ps.p256dh_key,ps.auth_key,
               ps.status::text AS subscription_status,ps.deleted_at AS subscription_deleted_at,
               latest.status::text AS latest_status,latest.provider_error_code AS latest_code
          FROM delivery_batch_recipients dbr
@@ -736,15 +856,74 @@ export class DeliveryProcessor {
         row.subscription_deleted_at === null &&
         (row.latest_status === null ||
           ['throttled', 'unknown'].includes(row.latest_status) ||
-          (row.latest_status === 'failed' && row.latest_code === 'MOCK_UNAVAILABLE')),
+          (row.latest_status === 'failed' && retryableProviderCode(row.latest_code))),
     );
   }
+
+  private async loadProviderConfig(
+    organizationId: string,
+    providerConfigId: string,
+    provider: 'fcm' | 'web_push',
+  ): Promise<ProviderConfigRecord> {
+    const result = await this.pool.query<{
+      id: string;
+      provider: 'fcm' | 'web_push';
+      environment: 'development' | 'staging' | 'production';
+      enabled: boolean;
+      project_identifier: string | null;
+      public_key: string | null;
+      secret_reference: string | null;
+      config: Record<string, unknown>;
+      version: number;
+    }>(
+      `SELECT id,provider,environment,enabled,project_identifier,public_key,
+              secret_reference,config,version
+         FROM provider_configs
+        WHERE id=$1 AND organization_id=$2 AND provider=$3
+          AND enabled AND deleted_at IS NULL`,
+      [providerConfigId, organizationId, provider],
+    );
+    const row = result.rows[0];
+    if (!row) throw new Error('Enabled provider configuration is unavailable.');
+    return {
+      id: row.id,
+      provider: row.provider,
+      environment: row.environment,
+      enabled: row.enabled,
+      projectIdentifier: row.project_identifier,
+      publicKey: row.public_key,
+      secretReference: row.secret_reference,
+      config: row.config,
+      version: row.version,
+    };
+  }
+}
+
+interface TestSendSubscriptionRow {
+  readonly id: string;
+  readonly device_id: string;
+  readonly platform: 'web' | 'android' | 'ios';
+  readonly provider_config_id: string;
+  readonly provider: 'fcm' | 'web_push';
+  readonly environment: 'development' | 'staging' | 'production';
+  readonly enabled: boolean;
+  readonly project_identifier: string | null;
+  readonly public_key: string | null;
+  readonly secret_reference: string | null;
+  readonly config: Record<string, unknown>;
+  readonly version: number;
+  readonly token_ciphertext: Buffer | null;
+  readonly endpoint: string | null;
+  readonly p256dh_key: string | null;
+  readonly auth_key: string | null;
 }
 
 export class TestSendProcessor {
   public constructor(
     private readonly pool: Pool,
     private readonly providers: Readonly<Record<'fcm' | 'web_push', PushProvider>>,
+    private readonly providerFactory?: ProviderAdapterFactory,
+    private readonly subscriptionCipher?: SensitiveValueCipher,
   ) {}
 
   public async send(outboxEventId: string): Promise<number> {
@@ -769,28 +948,70 @@ export class TestSendProcessor {
     }>('SELECT title,body,ttl_seconds FROM notifications WHERE id=$1', [item.aggregate_id]);
     const content = notification.rows[0];
     if (!content) return 0;
-    const subscriptions = await this.pool.query<{
-      id: string;
-      platform: 'web' | 'android' | 'ios';
-    }>(
-      `SELECT ps.id,ps.platform FROM push_subscriptions ps
+    const subscriptions = await this.pool.query<TestSendSubscriptionRow>(
+      `SELECT ps.id,ps.device_id,ps.platform,ps.provider_config_id,ps.token_ciphertext,
+              ps.endpoint,ps.p256dh_key,ps.auth_key,pc.provider,pc.environment,pc.enabled,
+              pc.project_identifier,pc.public_key,pc.secret_reference,pc.config,pc.version
+         FROM push_subscriptions ps
         JOIN devices d ON d.id=ps.device_id JOIN provider_configs pc ON pc.id=ps.provider_config_id
        WHERE ps.organization_id=$1 AND d.id=ANY($2::uuid[]) AND ps.status='active'
          AND ps.deleted_at IS NULL AND d.deleted_at IS NULL AND pc.enabled AND pc.deleted_at IS NULL`,
       [item.organization_id, deviceIds],
     );
-    for (const provider of ['fcm', 'web_push'] as const) {
-      const recipients = subscriptions.rows
-        .filter((row) =>
-          provider === 'web_push' ? row.platform === 'web' : row.platform !== 'web',
-        )
-        .map((row) => ({ subscriptionId: row.id }));
-      if (recipients.length === 0) continue;
-      await this.providers[provider].sendBatch({
+    const groups = new Map<string, TestSendSubscriptionRow[]>();
+    for (const row of subscriptions.rows) {
+      const key = `${row.provider_config_id}:${row.platform}`;
+      groups.set(key, [...(groups.get(key) ?? []), row]);
+    }
+    let allMock = true;
+    for (const rows of groups.values()) {
+      const first = rows[0];
+      if (!first) continue;
+      const config: ProviderConfigRecord = {
+        id: first.provider_config_id,
+        provider: first.provider,
+        environment: first.environment,
+        enabled: first.enabled,
+        projectIdentifier: first.project_identifier,
+        publicKey: first.public_key,
+        secretReference: first.secret_reference,
+        config: first.config,
+        version: first.version,
+      };
+      const provider = this.providerFactory
+        ? await this.providerFactory.get(config, first.platform)
+        : this.providers[first.provider];
+      const recipients = await Promise.all(
+        rows.map(async (row) => {
+          if (!this.subscriptionCipher) return { subscriptionId: row.id };
+          if (row.platform === 'web') {
+            if (!row.endpoint || !row.p256dh_key || !row.auth_key) {
+              throw new Error('Encrypted Web Push test subscription is incomplete.');
+            }
+            return {
+              subscriptionId: row.id,
+              deviceId: row.device_id,
+              webPush: {
+                endpoint: await this.subscriptionCipher.decrypt(row.endpoint),
+                p256dh: await this.subscriptionCipher.decrypt(row.p256dh_key),
+                auth: await this.subscriptionCipher.decrypt(row.auth_key),
+              },
+            };
+          }
+          if (!row.token_ciphertext) throw new Error('Encrypted FCM test token is missing.');
+          return {
+            subscriptionId: row.id,
+            deviceId: row.device_id,
+            token: await this.subscriptionCipher.decrypt(row.token_ciphertext),
+          };
+        }),
+      );
+      const sent = await provider.sendBatch({
         notificationId: item.aggregate_id,
         message: { title: content.title, body: content.body, ttlSeconds: content.ttl_seconds },
         recipients,
       });
+      allMock &&= sent.mock;
     }
     await this.pool.query(
       `INSERT INTO audit_logs(organization_id,actor_type,action,resource_type,resource_id,metadata)
@@ -800,12 +1021,118 @@ export class TestSendProcessor {
         item.aggregate_id,
         JSON.stringify({
           recipientCount: subscriptions.rows.length,
-          mock: true,
+          mock: allMock,
           excludedFromMetrics: true,
         }),
       ],
     );
     return subscriptions.rows.length;
+  }
+}
+
+export class ProviderTestProcessor {
+  public constructor(
+    private readonly pool: Pool,
+    private readonly providers: Readonly<Record<'fcm' | 'web_push', PushProvider>>,
+    private readonly providerFactory?: ProviderAdapterFactory,
+    private readonly subscriptionCipher?: SensitiveValueCipher,
+  ) {}
+
+  public async send(outboxEventId: string): Promise<number> {
+    const result = await this.pool.query<{
+      organization_id: string;
+      aggregate_id: string;
+      provider: 'fcm' | 'web_push';
+      environment: 'development' | 'staging' | 'production';
+      enabled: boolean;
+      project_identifier: string | null;
+      public_key: string | null;
+      secret_reference: string | null;
+      config: Record<string, unknown>;
+      version: number;
+      subscription_id: string;
+      device_id: string;
+      platform: 'web' | 'android' | 'ios';
+      token_ciphertext: Buffer | null;
+      endpoint: string | null;
+      p256dh_key: string | null;
+      auth_key: string | null;
+    }>(
+      `SELECT oe.organization_id,oe.aggregate_id,pc.provider,pc.environment,pc.enabled,
+              pc.project_identifier,pc.public_key,pc.secret_reference,pc.config,pc.version,
+              ps.id AS subscription_id,ps.device_id,ps.platform,ps.token_ciphertext,
+              ps.endpoint,ps.p256dh_key,ps.auth_key
+         FROM outbox_events oe
+         JOIN provider_configs pc ON pc.id=oe.aggregate_id AND pc.organization_id=oe.organization_id
+         JOIN push_subscriptions ps ON ps.id=(oe.payload->>'subscriptionId')::uuid
+           AND ps.provider_config_id=pc.id AND ps.organization_id=oe.organization_id
+        WHERE oe.id=$1 AND oe.event_type='provider.test_requested' AND pc.enabled
+          AND pc.deleted_at IS NULL AND ps.status='active' AND ps.deleted_at IS NULL
+          AND EXISTS(
+            SELECT 1 FROM notification_test_recipients tr
+             WHERE tr.organization_id=oe.organization_id AND tr.device_id=ps.device_id)`,
+      [outboxEventId],
+    );
+    const row = result.rows[0];
+    if (!row) return 0;
+    const config: ProviderConfigRecord = {
+      id: row.aggregate_id,
+      provider: row.provider,
+      environment: row.environment,
+      enabled: row.enabled,
+      projectIdentifier: row.project_identifier,
+      publicKey: row.public_key,
+      secretReference: row.secret_reference,
+      config: row.config,
+      version: row.version,
+    };
+    const provider = this.providerFactory
+      ? await this.providerFactory.get(config, row.platform)
+      : this.providers[row.provider];
+    const recipient = this.subscriptionCipher
+      ? row.platform === 'web'
+        ? {
+            subscriptionId: row.subscription_id,
+            deviceId: row.device_id,
+            webPush: {
+              endpoint: await this.subscriptionCipher.decrypt(row.endpoint ?? ''),
+              p256dh: await this.subscriptionCipher.decrypt(row.p256dh_key ?? ''),
+              auth: await this.subscriptionCipher.decrypt(row.auth_key ?? ''),
+            },
+          }
+        : {
+            subscriptionId: row.subscription_id,
+            deviceId: row.device_id,
+            token: await this.subscriptionCipher.decrypt(row.token_ciphertext ?? Buffer.alloc(0)),
+          }
+      : { subscriptionId: row.subscription_id };
+    const sent = await provider.sendBatch({
+      notificationId: row.aggregate_id,
+      recipients: [recipient],
+      message: {
+        title: 'Provider test',
+        body: 'Single confirmed test recipient',
+        ttlSeconds: 60,
+        priority: 'normal',
+      },
+    });
+    const delivery = sent.results[0];
+    await this.pool.query(
+      `INSERT INTO audit_logs
+        (organization_id,actor_type,action,resource_type,resource_id,metadata)
+       VALUES($1,'system','provider.test_completed','provider_config',$2,$3::jsonb)`,
+      [
+        row.organization_id,
+        row.aggregate_id,
+        JSON.stringify({
+          subscriptionId: row.subscription_id,
+          status: delivery?.status ?? 'unknown',
+          code: delivery?.code ?? 'NO_RESULT',
+          mock: sent.mock,
+        }),
+      ],
+    );
+    return 1;
   }
 }
 
@@ -903,6 +1230,7 @@ export class EngineRuntime {
   public readonly resolver: AudienceResolver;
   public readonly delivery: DeliveryProcessor;
   public readonly testSend: TestSendProcessor;
+  public readonly providerTest: ProviderTestProcessor;
   public readonly finalizer: Finalizer;
   public readonly metrics: MetricsAggregator;
   public constructor(private readonly config: EngineConfig) {
@@ -916,6 +1244,19 @@ export class EngineRuntime {
       config.recipientVarianceAbsolute,
       config.recipientVariancePercent,
     );
+    const realProviderFactory =
+      config.providerMode === 'real'
+        ? new ProviderAdapterFactory(
+            'real',
+            new MountedFileProviderSecretResolver(),
+            config.providerMaximumConcurrency ?? config.deliveryConcurrency,
+            config.mockScenarioDefault,
+          )
+        : undefined;
+    const subscriptionCipher =
+      config.providerMode === 'real' && config.subscriptionEncryptionKey
+        ? new SensitiveValueCipher(config.subscriptionEncryptionKey)
+        : undefined;
     this.delivery = new DeliveryProcessor(
       this.pool,
       {
@@ -929,13 +1270,62 @@ export class EngineRuntime {
         consecutiveFailures: config.circuitConsecutiveFailures,
       },
       config.retryBackoffMs,
+      realProviderFactory,
+      subscriptionCipher,
+      config.notificationEventHmacSecret
+        ? {
+            secret: config.notificationEventHmacSecret,
+            ttlSeconds: config.notificationEventTokenTtlSeconds ?? 86_400,
+          }
+        : undefined,
     );
-    this.testSend = new TestSendProcessor(this.pool, {
-      fcm: new MockPushProvider('fcm', config.mockScenarioDefault),
-      web_push: new MockPushProvider('web_push', config.mockScenarioDefault),
-    });
+    this.testSend = new TestSendProcessor(
+      this.pool,
+      {
+        fcm: new MockPushProvider('fcm', config.mockScenarioDefault),
+        web_push: new MockPushProvider('web_push', config.mockScenarioDefault),
+      },
+      realProviderFactory,
+      subscriptionCipher,
+    );
+    this.providerTest = new ProviderTestProcessor(
+      this.pool,
+      {
+        fcm: new MockPushProvider('fcm', config.mockScenarioDefault),
+        web_push: new MockPushProvider('web_push', config.mockScenarioDefault),
+      },
+      realProviderFactory,
+      subscriptionCipher,
+    );
     this.finalizer = new Finalizer(this.pool);
     this.metrics = new MetricsAggregator(this.pool);
+  }
+  public async validateProviderConfiguration(): Promise<void> {
+    if (this.config.providerMode !== 'real') return;
+    const result = await this.pool.query<{
+      provider: 'fcm' | 'web_push';
+      project_identifier: string | null;
+      public_key: string | null;
+      secret_reference: string | null;
+      config: Record<string, unknown>;
+    }>(
+      `SELECT provider,project_identifier,public_key,secret_reference,config
+         FROM provider_configs WHERE enabled AND deleted_at IS NULL`,
+    );
+    for (const row of result.rows) {
+      if (row.provider === 'fcm' && (!row.project_identifier || !row.secret_reference)) {
+        throw new Error('Enabled FCM provider configuration is incomplete.');
+      }
+      if (
+        row.provider === 'web_push' &&
+        (!row.public_key ||
+          !row.secret_reference ||
+          typeof row.config.subject !== 'string' ||
+          row.config.subject.length === 0)
+      ) {
+        throw new Error('Enabled Web Push provider configuration is incomplete.');
+      }
+    }
   }
   public start(): void {
     const connection = redisConnection(this.config.redisUrl);
@@ -945,7 +1335,9 @@ export class EngineRuntime {
         async (job) =>
           job.name === 'notification.test_send_requested'
             ? this.testSend.send(String(job.data.outboxEventId))
-            : this.resolver.resolve(String(job.data.notificationId)),
+            : job.name === 'provider.test_requested'
+              ? this.providerTest.send(String(job.data.outboxEventId))
+              : this.resolver.resolve(String(job.data.notificationId)),
         { connection, concurrency: this.config.resolveConcurrency },
       ),
       new Worker<Record<string, unknown>>(

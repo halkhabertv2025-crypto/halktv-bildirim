@@ -60,6 +60,18 @@ export class RateLimitService implements OnModuleInit, OnModuleDestroy {
     return result === 'OK';
   }
 
+  public async consumeSdkAttempt(
+    dimension: string,
+    value: string,
+    maximum: number,
+    windowSeconds = 60,
+  ): Promise<void> {
+    const count = await this.increment(this.key(`sdk-${dimension}`, value), windowSeconds);
+    if (count > maximum) {
+      throw new AuthError('RATE_LIMITED', 429, 'Too many SDK requests.');
+    }
+  }
+
   private key(dimension: string, value: string): string {
     const fingerprint = createHmac('sha256', this.config.REFRESH_TOKEN_HMAC_SECRET)
       .update(value)

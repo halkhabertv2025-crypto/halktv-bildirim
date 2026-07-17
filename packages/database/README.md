@@ -151,9 +151,8 @@ outbox events remain authoritative in PostgreSQL. Redis/BullMQ transports identi
 references and can be rebuilt from unpublished outbox events. Provider credentials, raw mobile
 tokens and Web Push endpoint keys are never copied into queue payloads.
 
-Notification Engine Phase 1 uses deterministic mock FCM and Web Push adapters. Production startup
-rejects mock mode unless `ALLOW_PRODUCTION_MOCK_PROVIDER=true` is deliberately set for an isolated
-safe environment.
+Notification Engine Phase 1 uses deterministic mock FCM and Web Push adapters. Provider Delivery
+adds real adapters in the worker process; production requires `PUSH_PROVIDER_MODE=real`.
 
 The forward-only notification-engine migration adds `delivery_batch_recipients` as the durable,
 exact membership of each planned batch. Workers verify the stored SHA-256 checksum against these
@@ -162,3 +161,8 @@ results. Scope validation rejects a batch, notification, organization, or subscr
 Rollback requires stopping delivery workers, preserving any required attempt history, then removing
 the trigger/function and table through a reviewed compensating migration; applied migrations are
 never edited in place.
+
+Provider Delivery reuses the audience schema. Mobile tokens and browser destination values are
+encrypted before insertion; fingerprints remain available for reconciliation. Firebase
+service-account JSON and VAPID private keys remain external secret references. No migration is
+required because the existing bytea/text destination columns store versioned encryption envelopes.

@@ -7,7 +7,7 @@ describe('worker provider wiring', () => {
     expect(health).toEqual({ provider: 'web_push', status: 'healthy', mock: true });
   });
 
-  it('rejects mock providers in production without the explicit safety flag', () => {
+  it('requires real, complete provider configuration in production', () => {
     expect(() =>
       createRuntime({
         NODE_ENV: 'production',
@@ -15,7 +15,15 @@ describe('worker provider wiring', () => {
         REDIS_URL: 'redis://localhost:56379',
         PUSH_PROVIDER_MODE: 'mock',
       }),
-    ).toThrow('Mock providers are disabled in production.');
+    ).toThrow('Production requires real push provider mode.');
+    expect(() =>
+      createRuntime({
+        NODE_ENV: 'production',
+        DATABASE_URL: 'postgresql://local.invalid/test',
+        REDIS_URL: 'redis://localhost:56379',
+        PUSH_PROVIDER_MODE: 'real',
+      }),
+    ).toThrow('Real push provider configuration is incomplete.');
   });
 
   it('rejects invalid mock scenario and retry configuration', () => {

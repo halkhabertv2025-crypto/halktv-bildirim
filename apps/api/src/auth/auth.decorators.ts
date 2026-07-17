@@ -4,6 +4,7 @@ import { AuthError, type PermissionContext, type UserPermissionContext } from '.
 
 export const PUBLIC_ROUTE = 'auth:public';
 export const REQUIRED_PERMISSIONS = 'auth:required-permissions';
+export const REQUIRED_ANY_PERMISSION = 'auth:required-any-permission';
 export const MFA_REQUIRED = 'auth:mfa-required';
 export const STEP_UP_REQUIRED = 'auth:step-up-required';
 
@@ -15,6 +16,8 @@ export interface StepUpRequirement {
 export const Public = () => SetMetadata(PUBLIC_ROUTE, true);
 export const RequirePermissions = (...permissions: readonly string[]) =>
   SetMetadata(REQUIRED_PERMISSIONS, permissions);
+export const RequireAnyPermission = (...permissions: readonly string[]) =>
+  SetMetadata(REQUIRED_ANY_PERMISSION, permissions);
 export const RequireMfa = () => SetMetadata(MFA_REQUIRED, true);
 export const RequireStepUp = (action: string, oneTime = true) =>
   SetMetadata(STEP_UP_REQUIRED, { action, oneTime } satisfies StepUpRequirement);

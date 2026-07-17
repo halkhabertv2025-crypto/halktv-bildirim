@@ -80,7 +80,16 @@ describe('Auth authorization guards', () => {
     ).toThrow(expect.objectContaining({ code: 'AUTH_ORIGIN_DENIED' }));
 
     const production = new OriginGuard(
-      createAuthTestConfig({ NODE_ENV: 'production', AUTH_SECURE_COOKIE: 'true' }),
+      createAuthTestConfig({
+        NODE_ENV: 'production',
+        AUTH_SECURE_COOKIE: 'true',
+        PUSH_PROVIDER_MODE: 'real',
+        FIREBASE_PROJECT_ID: 'test-project',
+        FIREBASE_CREDENTIALS_REFERENCE: 'file:C:/test/firebase.json',
+        VAPID_SUBJECT: 'mailto:ops@example.test',
+        VAPID_PUBLIC_KEY: 'test-public-key',
+        VAPID_PRIVATE_KEY_REFERENCE: 'file:C:/test/vapid.key',
+      }),
     );
     expect(() =>
       production.canActivate(

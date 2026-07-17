@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { CompactEncrypt, compactDecrypt } from 'jose';
 
 export type ProviderKind = 'fcm' | 'web_push';
 export type MockScenario =
@@ -111,12 +112,14 @@ export function finalNotificationStatus(
 export class CircuitBreaker {
   private samples: boolean[] = [];
   private consecutiveFailures = 0;
+  private forcedOpen = false;
   public constructor(
     private readonly consecutiveFailureLimit = 20,
     private readonly minimumSamples = 100,
     private readonly failureRatio = 0.5,
   ) {}
   public record(success: boolean): void {
+    if (success) this.forcedOpen = false;
     this.samples.push(success);
     if (this.samples.length > this.minimumSamples) this.samples.shift();
     this.consecutiveFailures = success ? 0 : this.consecutiveFailures + 1;
@@ -124,10 +127,14 @@ export class CircuitBreaker {
   public isOpen(): boolean {
     const failures = this.samples.filter((success) => !success).length;
     return (
+      this.forcedOpen ||
       this.consecutiveFailures >= this.consecutiveFailureLimit ||
       (this.samples.length >= this.minimumSamples &&
         failures / this.samples.length >= this.failureRatio)
     );
+  }
+  public open(): void {
+    this.forcedOpen = true;
   }
 }
 
@@ -135,10 +142,29 @@ export interface PushMessage {
   readonly title: string;
   readonly body: string;
   readonly ttlSeconds: number;
+  readonly priority?: 'low' | 'normal' | 'high' | 'breaking';
+  readonly imageUrl?: string;
+  readonly clickUrl?: string;
+  readonly iconUrl?: string;
+  readonly badgeUrl?: string;
+  readonly collapseKey?: string;
+  readonly customData?: Readonly<Record<string, string>>;
+  readonly mutableContent?: boolean;
+  readonly contentAvailable?: boolean;
+  readonly requireInteraction?: boolean;
+}
+export interface WebPushDestination {
+  readonly endpoint: string;
+  readonly p256dh: string;
+  readonly auth: string;
 }
 export interface PushRecipient {
   readonly subscriptionId: string;
   readonly scenario?: MockScenario;
+  readonly deviceId?: string;
+  readonly token?: string;
+  readonly webPush?: WebPushDestination;
+  readonly eventToken?: string;
 }
 export interface SendBatchInput {
   readonly notificationId: string;
@@ -151,16 +177,19 @@ export interface SendResult {
   readonly retryable: boolean;
   readonly code: string;
   readonly retryAfterMs?: number;
+  readonly providerMessageId?: string;
+  readonly configurationFailure?: boolean;
 }
 export interface SendBatchResult {
   readonly provider: ProviderKind;
-  readonly mock: true;
+  readonly mock: boolean;
   readonly results: readonly SendResult[];
 }
 export interface ProviderHealth {
   readonly provider: ProviderKind;
-  readonly status: 'healthy';
-  readonly mock: true;
+  readonly status: 'healthy' | 'degraded' | 'unavailable';
+  readonly mock: boolean;
+  readonly code?: string;
 }
 export interface PushProvider {
   sendBatch(input: SendBatchInput): Promise<SendBatchResult>;
@@ -232,4 +261,88 @@ export class MockPushProvider implements PushProvider {
   public testConnection(): Promise<ProviderHealth> {
     return Promise.resolve({ provider: this.provider, status: 'healthy', mock: true });
   }
+}
+
+export class SensitiveValueCipher {
+  private readonly key: Uint8Array;
+
+  public constructor(base64UrlKey: string) {
+    this.key = Buffer.from(base64UrlKey, 'base64url');
+    if (this.key.length !== 32) {
+      throw new Error('Sensitive-value encryption key must contain exactly 32 bytes.');
+    }
+  }
+
+  public async encrypt(plaintext: string): Promise<Buffer> {
+    const compact = await new CompactEncrypt(new TextEncoder().encode(plaintext))
+      .setProtectedHeader({ alg: 'dir', enc: 'A256GCM', typ: 'pulse-subscription+jwe' })
+      .encrypt(this.key);
+    return Buffer.from(compact, 'utf8');
+  }
+
+  public async decrypt(ciphertext: Buffer | string): Promise<string> {
+    const serialized = typeof ciphertext === 'string' ? ciphertext : ciphertext.toString('utf8');
+    const result = await compactDecrypt(serialized, this.key, {
+      keyManagementAlgorithms: ['dir'],
+      contentEncryptionAlgorithms: ['A256GCM'],
+    });
+    if (result.protectedHeader.typ !== 'pulse-subscription+jwe') {
+      throw new Error('Encrypted subscription envelope type is invalid.');
+    }
+    return new TextDecoder().decode(result.plaintext);
+  }
+}
+
+export function canonicalFingerprint(value: string): string {
+  return createHash('sha256').update(value.trim()).digest('hex');
+}
+
+export interface NotificationEventTokenClaims {
+  readonly organizationId: string;
+  readonly notificationId: string;
+  readonly subscriptionId: string;
+  readonly deviceId: string;
+  readonly expiresAt: number;
+}
+
+export function signNotificationEventToken(
+  claims: NotificationEventTokenClaims,
+  secret: string,
+): string {
+  const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  const signature = createHmac('sha256', secret).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+export function verifyNotificationEventToken(
+  token: string,
+  secret: string,
+  nowSeconds = Math.floor(Date.now() / 1000),
+): NotificationEventTokenClaims {
+  const [payload, signature, extra] = token.split('.');
+  if (!payload || !signature || extra) throw new Error('Notification event token is invalid.');
+  const expected = createHmac('sha256', secret).update(payload).digest();
+  const received = Buffer.from(signature, 'base64url');
+  if (expected.length !== received.length || !timingSafeEqual(expected, received)) {
+    throw new Error('Notification event token is invalid.');
+  }
+  const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as unknown;
+  if (
+    !claims ||
+    typeof claims !== 'object' ||
+    !('organizationId' in claims) ||
+    typeof claims.organizationId !== 'string' ||
+    !('notificationId' in claims) ||
+    typeof claims.notificationId !== 'string' ||
+    !('subscriptionId' in claims) ||
+    typeof claims.subscriptionId !== 'string' ||
+    !('deviceId' in claims) ||
+    typeof claims.deviceId !== 'string' ||
+    !('expiresAt' in claims) ||
+    typeof claims.expiresAt !== 'number' ||
+    claims.expiresAt <= nowSeconds
+  ) {
+    throw new Error('Notification event token is expired or malformed.');
+  }
+  return claims as NotificationEventTokenClaims;
 }

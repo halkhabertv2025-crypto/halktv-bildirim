@@ -10,6 +10,8 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch src/main.ts",
     "lint": "eslint src test",
+    "provider:test-fcm": "tsx src/provider-test.cli.ts fcm",
+    "provider:test-webpush": "tsx src/provider-test.cli.ts web_push",
     "test": "vitest run --config ../../vitest.config.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
@@ -17,10 +19,14 @@
     "@pulse/shared": "workspace:*",
     "bullmq": "^5.66.4",
     "dotenv": "^17.4.2",
-    "pg": "^8.22.0"
+    "firebase-admin": "^13.6.0",
+    "jose": "^6.2.3",
+    "pg": "^8.22.0",
+    "web-push": "^3.6.7"
   },
   "devDependencies": {
     "@types/pg": "^8.20.0",
+    "@types/web-push": "^3.6.4",
     "tsx": "^4.21.0"
   }
 }

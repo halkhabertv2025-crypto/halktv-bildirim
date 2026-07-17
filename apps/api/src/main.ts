@@ -13,6 +13,7 @@ import { AuthExceptionFilter } from './auth/auth-exception.filter.js';
 import { Public } from './auth/auth.decorators.js';
 import { AuthModule } from './auth/auth.module.js';
 import { NotificationModule } from './notifications/notification.module.js';
+import { ProviderModule } from './providers/provider.module.js';
 import { isTrustedProxy, validateCidrs } from './auth/ip-policy.service.js';
 
 @Controller('health')
@@ -30,7 +31,7 @@ export interface BootstrapOptions {
 
 function createAppModule(config: AppConfig) {
   @Module({
-    imports: [AuthModule.register(config), NotificationModule],
+    imports: [AuthModule.register(config), NotificationModule, ProviderModule],
     controllers: [HealthController],
   })
   // Nest modules are declarative metadata containers by design.

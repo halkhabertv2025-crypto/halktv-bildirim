@@ -6,6 +6,7 @@ import { AuditService } from './audit.service.js';
 import {
   MFA_REQUIRED,
   PUBLIC_ROUTE,
+  REQUIRED_ANY_PERMISSION,
   REQUIRED_PERMISSIONS,
   STEP_UP_REQUIRED,
   type StepUpRequirement,
@@ -101,15 +102,30 @@ export class PermissionsGuard implements CanActivate {
         context.getHandler(),
         context.getClass(),
       ]) ?? [];
-    if (required.length === 0) {
+    const requiredAny =
+      this.reflector.getAllAndOverride<readonly string[] | undefined>(REQUIRED_ANY_PERMISSION, [
+        context.getHandler(),
+        context.getClass(),
+      ]) ?? [];
+    if (required.length === 0 && requiredAny.length === 0) {
       return true;
     }
     const request = context.switchToHttp().getRequest<FastifyRequest>();
     if (!request.auth) {
       throw new AuthError('AUTH_TOKEN_INVALID', 401, 'Access token is invalid.');
     }
-    if (!this.permissions.hasAll(request.auth, required)) {
-      const missing = required.filter((permission) => !request.auth?.permissions.has(permission));
+    if (
+      !this.permissions.hasAll(request.auth, required) ||
+      (requiredAny.length > 0 &&
+        !requiredAny.some((permission) => request.auth?.permissions.has(permission)))
+    ) {
+      const missing = [
+        ...required.filter((permission) => !request.auth?.permissions.has(permission)),
+        ...(requiredAny.length > 0 &&
+        !requiredAny.some((permission) => request.auth?.permissions.has(permission))
+          ? requiredAny
+          : []),
+      ];
       await this.audit.permissionDenied(request.auth, missing, requestMetadata(request));
       throw new AuthError('AUTH_PERMISSION_DENIED', 403, 'Permission denied.');
     }

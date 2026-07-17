@@ -12,6 +12,8 @@ const authConfig = {
   MFA_ENCRYPTION_KEY: 'BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc',
   MFA_RECOVERY_HMAC_SECRET: 'test-mfa-recovery-hmac-secret-32-chars',
   API_KEY_HMAC_SECRET: 'test-api-key-hmac-secret-32-characters',
+  SUBSCRIPTION_ENCRYPTION_KEY: 'CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk',
+  NOTIFICATION_EVENT_HMAC_SECRET: 'test-event-hmac-secret-at-least-32-chars',
   ALLOWED_ADMIN_ORIGINS: 'http://localhost:3000',
 } as const;
 
@@ -25,12 +27,25 @@ describe('parseConfig', () => {
       }).PUSH_PROVIDER_MODE,
     ).toBe('mock');
   });
-  it('rejects a real provider mode', () => {
+  it('validates complete real provider configuration', () => {
+    const parsed = parseConfig({
+      DATABASE_URL: 'postgresql://localhost/pulse',
+      REDIS_URL: 'redis://localhost',
+      PUSH_PROVIDER_MODE: 'real',
+      FIREBASE_PROJECT_ID: 'project-test',
+      FIREBASE_CREDENTIALS_REFERENCE: 'application-default',
+      VAPID_SUBJECT: 'mailto:operations@example.test',
+      VAPID_PUBLIC_KEY: 'public-test-key',
+      VAPID_PRIVATE_KEY_REFERENCE: 'file:C:/run/secrets/vapid',
+      WEB_PUSH_ALLOWED_ORIGINS: 'https://www.example.test',
+      ...authConfig,
+    });
+    expect(parsed.PUSH_PROVIDER_MODE).toBe('real');
     expect(() =>
       parseConfig({
         DATABASE_URL: 'postgresql://localhost/pulse',
         REDIS_URL: 'redis://localhost',
-        PUSH_PROVIDER_MODE: 'fcm',
+        PUSH_PROVIDER_MODE: 'real',
         ...authConfig,
       }),
     ).toThrow();
