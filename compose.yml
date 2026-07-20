@@ -1,4 +1,85 @@
 name: pulse-local
+
+x-runtime-security: &runtime-security
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+
+x-app-environment: &app-environment
+  NODE_ENV: ${NODE_ENV:-staging}
+  DEPLOYMENT_ENVIRONMENT: ${DEPLOYMENT_ENVIRONMENT:-staging}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  DATABASE_URL_FILE: /run/secrets/database_url
+  REDIS_URL_FILE: /run/secrets/redis_url
+  PUSH_PROVIDER_MODE: ${PUSH_PROVIDER_MODE:-mock}
+  FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:-}
+  FIREBASE_CREDENTIALS_REFERENCE: file:/run/secrets/firebase_credentials
+  VAPID_SUBJECT: ${VAPID_SUBJECT:-}
+  VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+  VAPID_PRIVATE_KEY_REFERENCE: file:/run/secrets/vapid_private_key
+  WEB_PUSH_ALLOWED_ORIGINS: ${WEB_PUSH_ALLOWED_ORIGINS:-}
+  WEB_PUSH_SERVICE_WORKER_PATH: /push-service-worker.js
+  WEB_PUSH_SERVICE_WORKER_SCOPE: /
+  SUBSCRIPTION_ENCRYPTION_KEY_FILE: /run/secrets/subscription_encryption_key
+  NOTIFICATION_EVENT_HMAC_SECRET_FILE: /run/secrets/notification_event_hmac_secret
+  JWT_ISSUER: ${JWT_ISSUER:-}
+  JWT_AUDIENCE: ${JWT_AUDIENCE:-pulse-notification-admin}
+  JWT_KEY_ID: ${JWT_KEY_ID:-}
+  JWT_PRIVATE_KEY_PATH: /run/secrets/jwt_private_key
+  JWT_PUBLIC_KEY_PATH: /run/secrets/jwt_public_key
+  REFRESH_TOKEN_HMAC_SECRET_FILE: /run/secrets/refresh_token_hmac_secret
+  PASSWORD_PEPPER_FILE: /run/secrets/password_pepper
+  AUTH_SECURE_COOKIE: ${AUTH_SECURE_COOKIE:-true}
+  ALLOWED_ADMIN_ORIGINS: ${ALLOWED_ADMIN_ORIGINS:-}
+  MFA_ENCRYPTION_KEY_FILE: /run/secrets/mfa_encryption_key
+  MFA_RECOVERY_HMAC_SECRET_FILE: /run/secrets/mfa_recovery_hmac_secret
+  API_KEY_HMAC_SECRET_FILE: /run/secrets/api_key_hmac_secret
+  TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-172.28.0.0/16}
+
+x-app-secrets: &app-secrets
+  - source: database_url
+    target: database_url
+    mode: 0400
+  - source: redis_url
+    target: redis_url
+    mode: 0400
+  - source: password_pepper
+    target: password_pepper
+    mode: 0400
+  - source: refresh_token_hmac_secret
+    target: refresh_token_hmac_secret
+    mode: 0400
+  - source: mfa_encryption_key
+    target: mfa_encryption_key
+    mode: 0400
+  - source: mfa_recovery_hmac_secret
+    target: mfa_recovery_hmac_secret
+    mode: 0400
+  - source: api_key_hmac_secret
+    target: api_key_hmac_secret
+    mode: 0400
+  - source: subscription_encryption_key
+    target: subscription_encryption_key
+    mode: 0400
+  - source: notification_event_hmac_secret
+    target: notification_event_hmac_secret
+    mode: 0400
+  - source: jwt_private_key
+    target: jwt_private_key
+    mode: 0400
+  - source: jwt_public_key
+    target: jwt_public_key
+    mode: 0400
+  - source: firebase_credentials
+    target: firebase_credentials
+    mode: 0400
+  - source: vapid_private_key
+    target: vapid_private_key
+    mode: 0400
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -13,6 +94,8 @@ services:
       timeout: 3s
       retries: 10
     volumes: ['postgres_data:/var/lib/postgresql/data']
+    networks: [data]
+    restart: unless-stopped
   redis:
     image: redis:7-alpine
     command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
@@ -23,6 +106,260 @@ services:
       timeout: 3s
       retries: 10
     volumes: ['redis_data:/data']
+    networks: [data]
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: migration
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unknown}
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+    secrets:
+      - source: database_url
+        target: database_url
+        mode: 0400
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [data]
+    read_only: true
+    tmpfs: [/tmp:size=64m, mode=1777]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: 'no'
+
+  api:
+    <<: *runtime-security
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unknown}
+    environment:
+      <<: *app-environment
+      API_PORT: 3001
+    secrets: *app-secrets
+    expose: ['3001']
+    healthcheck:
+      test: [CMD, wget, -qO-, http://127.0.0.1:3001/api/v1/health/ready]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks: [data, edge]
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 768M }
+        reservations: { memory: 256M }
+
+  worker:
+    <<: *runtime-security
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unknown}
+    environment:
+      <<: *app-environment
+      WORKER_HEALTH_PORT: 3002
+    secrets: *app-secrets
+    expose: ['3002']
+    healthcheck:
+      test: [CMD, wget, -qO-, http://127.0.0.1:3002/health/ready]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks: [data]
+    stop_grace_period: 60s
+    deploy:
+      resources:
+        limits: { cpus: '2.0', memory: 1G }
+        reservations: { memory: 384M }
+
+  admin:
+    <<: *runtime-security
+    build:
+      context: .
+      dockerfile: apps/admin/Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unknown}
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8080/api/v1}
+        NEXT_PUBLIC_APP_NAME: ${NEXT_PUBLIC_APP_NAME:-Pulse Bildirim Yönetimi}
+        NEXT_PUBLIC_ENVIRONMENT: ${DEPLOYMENT_ENVIRONMENT:-staging}
+    environment:
+      NODE_ENV: production
+      API_INTERNAL_BASE_URL: http://api:3001/api/v1
+    expose: ['3000']
+    healthcheck:
+      test: [CMD, wget, -qO-, http://127.0.0.1:3000/api/health/ready]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 6
+    depends_on:
+      api:
+        condition: service_healthy
+    networks: [edge]
+    deploy:
+      resources:
+        limits: { cpus: '1.0', memory: 512M }
+        reservations: { memory: 192M }
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [observability]
+    user: '65534:65534'
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+    read_only: true
+    tmpfs: [/tmp:size=32m, mode=1777]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports: ['127.0.0.1:59090:9090']
+    networks: [data]
+    depends_on:
+      api:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 512M }
+        reservations: { memory: 128M }
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    profiles: [observability]
+    user: '472:472'
+    environment:
+      GF_SECURITY_ADMIN_USER: pulse-admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_AUTH_ANONYMOUS_ENABLED: 'false'
+      GF_ANALYTICS_REPORTING_ENABLED: 'false'
+      GF_ANALYTICS_CHECK_FOR_UPDATES: 'false'
+    read_only: true
+    tmpfs: [/tmp:size=64m, mode=1777]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    secrets:
+      - source: grafana_admin_password
+        target: grafana_admin_password
+        mode: 0400
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ['127.0.0.1:53000:3000']
+    networks: [data]
+    depends_on:
+      prometheus:
+        condition: service_started
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 512M }
+        reservations: { memory: 128M }
+
+  reverse-proxy:
+    image: nginx:1.27-alpine
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+      - /var/cache/nginx:size=32m,mode=0755
+      - /var/run:size=4m,mode=0755
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETGID, SETUID]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/nginx/proxy-common.conf:/etc/nginx/proxy-common.conf:ro
+      - ${NGINX_ENVIRONMENT_CONFIG:-./deploy/nginx/staging.conf}:/etc/nginx/conf.d/environment.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      admin:
+        condition: service_healthy
+    networks: [edge]
+    healthcheck:
+      test: [CMD, wget, -qO-, http://127.0.0.1:8080/health/live]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits: { cpus: '0.5', memory: 128M }
+        reservations: { memory: 32M }
+
 volumes:
   postgres_data:
   redis_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  edge:
+  data:
+    # Local development exposes database/Redis ports for host-run tests.
+    # Staging and production overlays mark this network internal.
+
+secrets:
+  database_url:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/database_url
+  redis_url:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/redis_url
+  postgres_password:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/postgres_password
+  redis_password:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/redis_password
+  password_pepper:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/password_pepper
+  refresh_token_hmac_secret:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/refresh_token_hmac_secret
+  mfa_encryption_key:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/mfa_encryption_key
+  mfa_recovery_hmac_secret:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/mfa_recovery_hmac_secret
+  api_key_hmac_secret:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/api_key_hmac_secret
+  subscription_encryption_key:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/subscription_encryption_key
+  notification_event_hmac_secret:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/notification_event_hmac_secret
+  jwt_private_key:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/jwt_private_key
+  jwt_public_key:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/jwt_public_key
+  firebase_credentials:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/firebase_credentials
+  vapid_private_key:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/vapid_private_key
+  grafana_admin_password:
+    file: ${SECRETS_DIRECTORY:-./deploy/secrets/staging}/grafana_admin_password

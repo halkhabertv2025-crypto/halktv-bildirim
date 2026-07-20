@@ -196,6 +196,40 @@ export interface PushProvider {
   testConnection(): Promise<ProviderHealth>;
 }
 
+export interface PrometheusSample {
+  readonly name: string;
+  readonly help: string;
+  readonly type: 'counter' | 'gauge';
+  readonly value: number;
+  readonly labels?: Readonly<Record<string, string>>;
+}
+
+function escapePrometheusLabel(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('\n', '\\n').replaceAll('"', '\\"');
+}
+
+export function renderPrometheus(samples: readonly PrometheusSample[]): string {
+  const described = new Set<string>();
+  const lines: string[] = [];
+  for (const sample of samples) {
+    if (!/^[a-zA-Z_:][a-zA-Z0-9_:]*$/u.test(sample.name)) {
+      throw new Error(`Invalid Prometheus metric name: ${sample.name}`);
+    }
+    if (!Number.isFinite(sample.value)) continue;
+    if (!described.has(sample.name)) {
+      lines.push(`# HELP ${sample.name} ${sample.help.replaceAll('\n', ' ')}`);
+      lines.push(`# TYPE ${sample.name} ${sample.type}`);
+      described.add(sample.name);
+    }
+    const labels = Object.entries(sample.labels ?? {})
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, value]) => `${key}="${escapePrometheusLabel(value)}"`)
+      .join(',');
+    lines.push(`${sample.name}${labels ? `{${labels}}` : ''} ${String(sample.value)}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
 export class MockPushProvider implements PushProvider {
   public constructor(
     private readonly provider: ProviderKind,

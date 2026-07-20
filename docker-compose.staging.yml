@@ -1,0 +1,47 @@
+name: pulse-staging
+
+services:
+  postgres:
+    ports: !reset []
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pulse_staging}
+      POSTGRES_USER: ${POSTGRES_USER:-pulse_staging}
+      POSTGRES_PASSWORD: !reset null
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - source: postgres_password
+        target: postgres_password
+        mode: 0400
+  redis:
+    ports: !reset []
+    command: !reset []
+    entrypoint: [/bin/sh, /usr/local/bin/pulse-redis-entrypoint]
+    environment:
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+    secrets:
+      - source: redis_password
+        target: redis_password
+        mode: 0400
+    volumes:
+      - redis_data:/data
+      - ./deploy/redis/entrypoint.sh:/usr/local/bin/pulse-redis-entrypoint:ro
+    healthcheck:
+      test:
+        [
+          CMD-SHELL,
+          'REDISCLI_AUTH="$$(cat /run/secrets/redis_password)" redis-cli ping | grep -q PONG',
+        ]
+  prometheus:
+    ports: !reset []
+  grafana:
+    ports: !reset []
+  reverse-proxy:
+    ports: ['${STAGING_HTTP_PORT:-8080}:8080']
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/nginx/proxy-common.conf:/etc/nginx/proxy-common.conf:ro
+      - ./deploy/nginx/staging.conf:/etc/nginx/conf.d/environment.conf:ro
+
+networks:
+  data:
+    internal: true

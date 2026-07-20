@@ -2123,3 +2123,19 @@ Requirements:
 ---
 
 **End of document**
+
+## OneSignal migration and cutover records
+
+The forward-only `onesignal_migration_cutover` migration adds sanitized import
+state, quarantined row diagnostics, deterministic cohort assignments, routing
+configuration, a logical-notification send ledger, acceptance evidence, and
+append-only cutover events. Raw tokens, browser endpoints, p256dh/auth keys,
+OneSignal REST keys, and provider credentials are not stored in migration
+tables. SHA-256 constraints protect checksums, identity fingerprints,
+deduplication keys, and step-up evidence hashes.
+
+Tenant/environment consistency is enforced in PostgreSQL for imported records,
+cohort targets, notification/provider assignments, and subscriptions.
+Historical records use restrictive foreign keys. Cutover events are immutable
+through a trigger. Routing rollback changes only forward state and pending
+assignments; it never reverses a schema migration or deletes history.

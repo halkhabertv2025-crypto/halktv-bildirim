@@ -44,6 +44,18 @@ export interface EngineConfig {
   readonly notificationEventTokenTtlSeconds?: number;
 }
 
+interface RoutedAudienceRecipient {
+  readonly id: string;
+  readonly platform: 'web' | 'android' | 'ios';
+  readonly provider_config_id: string;
+  readonly environment: 'development' | 'staging' | 'production';
+  readonly identity_fingerprint: string;
+  readonly cohort_bucket: number;
+  readonly cohort_percentage: number;
+  readonly migration_provider: 'legacy_onesignal' | 'new_platform' | 'shadow_only';
+  readonly migration_enabled: boolean;
+}
+
 function redisConnection(url: string) {
   const parsed = new URL(url);
   return {
@@ -75,6 +87,22 @@ export class QueueRegistry {
     const queue = this.queues.get(name);
     if (!queue) throw new Error(`Unknown queue: ${name}`);
     return queue;
+  }
+  public async ready(): Promise<boolean> {
+    try {
+      await Promise.all([...this.queues.values()].map((queue) => queue.waitUntilReady()));
+      return this.queues.size === NOTIFICATION_QUEUES.length;
+    } catch {
+      return false;
+    }
+  }
+  public async counts() {
+    return Promise.all(
+      [...this.queues.values()].map(async (queue) => ({
+        name: queue.name,
+        counts: await queue.getJobCounts('waiting', 'active', 'delayed', 'failed'),
+      })),
+    );
   }
   public async close(): Promise<void> {
     await Promise.all([...this.queues.values()].map((queue) => queue.close()));
@@ -248,24 +276,60 @@ export class AudienceResolver {
       );
       let cursor = '00000000-0000-0000-0000-000000000000';
       let recipientCount = 0;
+      let evaluatedRecipientCount = 0;
+      let legacyRecipientCount = 0;
+      let shadowRecipientCount = 0;
       const batchNumbers: Record<'web' | 'android' | 'ios', number> = {
         web: 0,
         android: 0,
         ios: 0,
       };
       for (;;) {
-        const page = await client.query<{
-          id: string;
-          platform: 'web' | 'android' | 'ios';
-          provider_config_id: string;
-        }>(this.audienceSql(), [item.organization_id, notificationId, cursor, this.batchSize]);
+        const page = await client.query<RoutedAudienceRecipient>(this.audienceSql(), [
+          item.organization_id,
+          notificationId,
+          cursor,
+          this.batchSize,
+        ]);
         if (page.rows.length === 0) break;
         const lastRecipient = page.rows.at(-1);
         if (!lastRecipient) break;
         cursor = lastRecipient.id;
-        recipientCount += page.rows.length;
-        const groups = new Map<string, typeof page.rows>();
+        evaluatedRecipientCount += page.rows.length;
+        const routedRows: RoutedAudienceRecipient[] = [];
         for (const recipient of page.rows) {
+          const deduplicationKey = createHash('sha256')
+            .update(`${item.organization_id}:${notificationId}:${recipient.identity_fingerprint}`)
+            .digest('hex');
+          if (recipient.migration_enabled) {
+            await client.query(
+              `INSERT INTO migration_send_ledger
+              (organization_id,environment,notification_id,push_subscription_id,
+               identity_fingerprint,logical_notification_id,deduplication_key,provider,
+               cohort_percentage,cohort_bucket,status)
+             VALUES($1,$2,$3,$4,$5,$3,$6,$7,$8,$9,'assigned')
+             ON CONFLICT(organization_id,logical_notification_id,identity_fingerprint)
+             DO NOTHING`,
+              [
+                item.organization_id,
+                recipient.environment,
+                notificationId,
+                recipient.id,
+                recipient.identity_fingerprint,
+                deduplicationKey,
+                recipient.migration_provider,
+                recipient.cohort_percentage,
+                recipient.cohort_bucket,
+              ],
+            );
+          }
+          if (recipient.migration_provider === 'new_platform') routedRows.push(recipient);
+          else if (recipient.migration_provider === 'legacy_onesignal') legacyRecipientCount += 1;
+          else shadowRecipientCount += 1;
+        }
+        recipientCount += routedRows.length;
+        const groups = new Map<string, RoutedAudienceRecipient[]>();
+        for (const recipient of routedRows) {
           const key = `${recipient.platform}:${recipient.provider_config_id}`;
           const group = groups.get(key) ?? [];
           group.push(recipient);
@@ -325,7 +389,7 @@ export class AudienceResolver {
         expectedRecipientCount !== null &&
         exceedsRecipientVariance(
           expectedRecipientCount,
-          recipientCount,
+          evaluatedRecipientCount,
           this.recipientVarianceAbsolute,
           this.recipientVariancePercent,
         )
@@ -359,7 +423,11 @@ export class AudienceResolver {
           [
             item.organization_id,
             notificationId,
-            JSON.stringify({ expectedRecipientCount, finalRecipientCount: recipientCount }),
+            JSON.stringify({
+              expectedRecipientCount,
+              evaluatedRecipientCount,
+              newPlatformRecipientCount: recipientCount,
+            }),
           ],
         );
         await client.query(
@@ -371,7 +439,7 @@ export class AudienceResolver {
             JSON.stringify({
               notificationId,
               expectedRecipientCount,
-              finalRecipientCount: recipientCount,
+              finalRecipientCount: evaluatedRecipientCount,
             }),
           ],
         );
@@ -381,6 +449,21 @@ export class AudienceResolver {
       await client.query(
         `UPDATE notifications SET final_recipient_count=$2,updated_at=now() WHERE id=$1`,
         [notificationId, recipientCount],
+      );
+      await client.query(
+        `INSERT INTO audit_logs
+          (organization_id,actor_type,action,resource_type,resource_id,metadata)
+         VALUES($1,'system','migration.audience.routed','notification',$2,$3::jsonb)`,
+        [
+          item.organization_id,
+          notificationId,
+          JSON.stringify({
+            evaluatedRecipientCount,
+            newPlatformRecipientCount: recipientCount,
+            legacyRecipientCount,
+            shadowRecipientCount,
+          }),
+        ],
       );
       await client.query(
         `UPDATE notification_jobs SET status='completed',completed_at=now(),updated_at=now() WHERE notification_id=$1 AND job_type='resolve' AND status IN ('pending','queued','processing')`,
@@ -402,10 +485,53 @@ export class AudienceResolver {
     }
   }
   private audienceSql() {
-    return `SELECT DISTINCT ON (ps.id) ps.id,ps.platform,ps.provider_config_id
+    return `SELECT DISTINCT ON (ps.id)
+        ps.id,ps.platform,ps.provider_config_id,d.environment,
+        (mrc.id IS NOT NULL) migration_enabled,
+        route.identity_fingerprint,
+        route.cohort_bucket,
+        CASE
+          WHEN COALESCE(mrc.mode,'new_platform_only'::migration_routing_mode)='new_platform_only'
+            THEN 100
+          WHEN COALESCE(mrc.mode,'new_platform_only'::migration_routing_mode)='canary'
+            THEN mrc.canary_percentage
+          ELSE 0
+        END cohort_percentage,
+        CASE
+          WHEN COALESCE(mrc.emergency_paused,false)
+            OR COALESCE(mrc.mode,'new_platform_only'::migration_routing_mode)
+              IN ('legacy_only','emergency_rollback')
+            THEN 'legacy_onesignal'
+          WHEN mrc.mode='shadow' THEN 'shadow_only'
+          WHEN COALESCE(mrc.mode,'new_platform_only'::migration_routing_mode)='new_platform_only'
+            THEN 'new_platform'
+          WHEN mrc.mode='canary' AND (
+            route.cohort_bucket < mrc.canary_percentage
+            OR EXISTS(
+              SELECT 1 FROM notification_test_recipients mtr
+               WHERE mtr.organization_id=$1 AND mtr.device_id=d.id
+            )
+          ) THEN 'new_platform'
+          ELSE 'legacy_onesignal'
+        END::migration_delivery_provider migration_provider
       FROM push_subscriptions ps
       JOIN devices d ON d.id=ps.device_id
       JOIN provider_configs pc ON pc.id=ps.provider_config_id
+      LEFT JOIN migration_routing_configs mrc
+        ON mrc.organization_id=ps.organization_id AND mrc.environment=d.environment
+      CROSS JOIN LATERAL (
+        SELECT
+          encode(digest(ps.organization_id::text || ':' || ps.id::text,'sha256'),'hex')
+            identity_fingerprint,
+          (
+            (
+              get_byte(digest(ps.organization_id::text || ':' || ps.id::text,'sha256'),0)::bigint * 16777216
+              + get_byte(digest(ps.organization_id::text || ':' || ps.id::text,'sha256'),1)::bigint * 65536
+              + get_byte(digest(ps.organization_id::text || ':' || ps.id::text,'sha256'),2)::bigint * 256
+              + get_byte(digest(ps.organization_id::text || ':' || ps.id::text,'sha256'),3)::bigint
+            ) % 100
+          )::int cohort_bucket
+      ) route
      WHERE ps.organization_id=$1 AND ps.id>$3::uuid AND ps.status='active'
        AND ps.deleted_at IS NULL AND (ps.expires_at IS NULL OR ps.expires_at>now())
        AND d.deleted_at IS NULL AND pc.enabled AND pc.deleted_at IS NULL
@@ -1225,6 +1351,10 @@ export class EngineRuntime {
   public readonly pool: Pool;
   public readonly queues: QueueRegistry;
   private readonly workers: Worker<Record<string, unknown>>[] = [];
+  private started = false;
+  private processedJobs = 0;
+  private failedJobs = 0;
+  private totalProcessingMs = 0;
   public readonly outbox: OutboxPublisher;
   public readonly scheduler: Scheduler;
   public readonly resolver: AudienceResolver;
@@ -1327,6 +1457,81 @@ export class EngineRuntime {
       }
     }
   }
+  public async readiness() {
+    const checks = {
+      database: false,
+      migrations: false,
+      redis: false,
+      queues: false,
+      providerConfiguration: false,
+    };
+    try {
+      await this.pool.query('SELECT 1');
+      checks.database = true;
+      const migration = await this.pool.query<{ pending: number; applied: number }>(
+        `SELECT
+           count(*) FILTER (WHERE finished_at IS NULL AND rolled_back_at IS NULL)::int AS pending,
+           count(*) FILTER (WHERE finished_at IS NOT NULL)::int AS applied
+         FROM _prisma_migrations`,
+      );
+      const migrationStatus = migration.rows[0] ?? { pending: 1, applied: 0 };
+      checks.migrations = migrationStatus.pending === 0 && migrationStatus.applied > 0;
+      await this.validateProviderConfiguration();
+      checks.providerConfiguration = true;
+    } catch {
+      // Readiness remains false and no secret-bearing error is returned.
+    }
+    checks.redis = await this.queues.ready();
+    checks.queues = checks.redis && this.started && this.workers.length === 8;
+    return {
+      status: Object.values(checks).every(Boolean) ? ('ready' as const) : ('not_ready' as const),
+      service: 'worker' as const,
+      checks,
+    };
+  }
+  public async operationalMetrics() {
+    const [queues, operational] = await Promise.all([
+      this.queues.counts().catch(() => []),
+      this.pool
+        .query<{
+          outbox_backlog: number;
+          unresolved_dead_letters: number;
+          scheduled_lag_seconds: number;
+          provider_average_latency_ms: number;
+          provider_normalized_failures: number;
+        }>(
+          `SELECT
+             (SELECT count(*)::int FROM outbox_events WHERE published_at IS NULL) AS outbox_backlog,
+             (SELECT count(*)::int FROM dead_letter_items WHERE resolved_at IS NULL) AS unresolved_dead_letters,
+             (SELECT COALESCE(EXTRACT(EPOCH FROM now()-min(scheduled_at)),0)::int
+                FROM notifications WHERE status='scheduled' AND scheduled_at<=now()) AS scheduled_lag_seconds,
+             (SELECT COALESCE(avg(latency_ms),0)::int FROM delivery_attempts
+               WHERE attempted_at >= now()-interval '5 minutes') AS provider_average_latency_ms,
+             (SELECT count(*)::int FROM delivery_attempts
+               WHERE attempted_at >= now()-interval '5 minutes'
+                 AND status IN ('failed','invalid_token','throttled','unknown'))
+               AS provider_normalized_failures`,
+        )
+        .catch(() => ({ rows: [] })),
+    ]);
+    return {
+      service: 'worker',
+      processing: {
+        completed: this.processedJobs,
+        failed: this.failedJobs,
+        averageDurationMs:
+          this.processedJobs === 0 ? 0 : Math.round(this.totalProcessingMs / this.processedJobs),
+      },
+      queues,
+      operational: operational.rows[0] ?? {
+        outbox_backlog: null,
+        unresolved_dead_letters: null,
+        scheduled_lag_seconds: null,
+        provider_average_latency_ms: null,
+        provider_normalized_failures: null,
+      },
+    };
+  }
   public start(): void {
     const connection = redisConnection(this.config.redisUrl);
     this.workers.push(
@@ -1381,10 +1586,18 @@ export class EngineRuntime {
       ),
     );
     for (const worker of this.workers) {
+      worker.on('completed', (job) => {
+        this.processedJobs += 1;
+        if (job.processedOn && job.finishedOn) {
+          this.totalProcessingMs += Math.max(0, job.finishedOn - job.processedOn);
+        }
+      });
       worker.on('failed', (job, error) => {
+        this.failedJobs += 1;
         if (job) void this.deadLetter(worker.name, job, error);
       });
     }
+    this.started = true;
   }
 
   private async deadLetter(
@@ -1443,6 +1656,7 @@ export class EngineRuntime {
       .add(item.job_name, payload, { jobId: `deadletter-recovery-${id}` });
   }
   public async close(): Promise<void> {
+    this.started = false;
     await Promise.all(this.workers.map((worker) => worker.close()));
     await this.queues.close();
     await this.pool.end();

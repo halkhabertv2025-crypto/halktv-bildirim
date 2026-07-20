@@ -173,6 +173,46 @@ enum WebhookDeliveryStatus {
   @@map("webhook_delivery_status")
 }
 
+enum MigrationRoutingMode {
+  LEGACY_ONLY        @map("legacy_only")
+  SHADOW             @map("shadow")
+  CANARY             @map("canary")
+  NEW_PLATFORM_ONLY  @map("new_platform_only")
+  EMERGENCY_ROLLBACK @map("emergency_rollback")
+
+  @@map("migration_routing_mode")
+}
+
+enum MigrationImportStatus {
+  PENDING   @map("pending")
+  RUNNING   @map("running")
+  COMPLETED @map("completed")
+  FAILED    @map("failed")
+  CANCELLED @map("cancelled")
+
+  @@map("migration_import_status")
+}
+
+enum MigrationRecordClassification {
+  DIRECTLY_RECONCILABLE               @map("directly_reconcilable")
+  REQUIRES_APPLICATION_REREGISTRATION @map("requires_application_reregistration")
+  REQUIRES_BROWSER_RESUBSCRIPTION     @map("requires_browser_resubscription")
+  INVALID                             @map("invalid")
+  DUPLICATE                           @map("duplicate")
+  UNSUPPORTED                         @map("unsupported")
+  REQUIRES_MANUAL_REVIEW              @map("requires_manual_review")
+
+  @@map("migration_record_classification")
+}
+
+enum MigrationDeliveryProvider {
+  LEGACY_ONESIGNAL @map("legacy_onesignal")
+  NEW_PLATFORM     @map("new_platform")
+  SHADOW_ONLY      @map("shadow_only")
+
+  @@map("migration_delivery_provider")
+}
+
 model Organization {
   id              String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name            String             @db.VarChar(160)
@@ -210,6 +250,13 @@ model Organization {
   idempotencyRecords       IdempotencyRecord[]
   auditLogs                AuditLog[]
   securityEvents           SecurityEvent[]
+  migrationImports         MigrationImport[]
+  migrationRecords         MigrationRecord[]
+  migrationRoutingConfigs  MigrationRoutingConfig[]
+  migrationCohorts         MigrationCohortAssignment[]
+  migrationSendLedger      MigrationSendLedger[]
+  migrationAcceptance      MigrationAcceptanceEvidence[]
+  migrationCutoverEvents   MigrationCutoverEvent[]
 
   @@index([status], map: "organizations_status_idx")
   @@map("organizations")
@@ -275,6 +322,8 @@ model User {
   auditLogs                  AuditLog[]                  @relation("AuditActorUser")
   securityEvents             SecurityEvent[]             @relation("SecurityEventUser")
   acknowledgedSecurityEvents SecurityEvent[]             @relation("SecurityEventAcknowledger")
+  changedMigrationRouting    MigrationRoutingConfig[]    @relation("MigrationRoutingChangedBy")
+  migrationCutoverEvents     MigrationCutoverEvent[]     @relation("MigrationCutoverActor")
 
   @@index([organizationId, lastLoginAt(sort: Desc)], map: "users_last_login_idx")
   @@map("users")
@@ -504,6 +553,8 @@ model Device {
   targets           NotificationTarget[]
   testRecipients    NotificationTestRecipient[]
   events            NotificationEvent[]
+  migrationRecords  MigrationRecord[]
+  migrationCohorts  MigrationCohortAssignment[]
 
   @@map("devices")
 }
@@ -534,12 +585,15 @@ model PushSubscription {
   updatedAt           DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
   deletedAt           DateTime?          @map("deleted_at") @db.Timestamptz(6)
 
-  organization     Organization             @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_organization_fk")
-  device           Device                   @relation(fields: [deviceId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "push_subscriptions_device_fk")
-  providerConfig   ProviderConfig           @relation(fields: [providerConfigId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_provider_config_fk")
+  organization     Organization                @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_organization_fk")
+  device           Device                      @relation(fields: [deviceId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "push_subscriptions_device_fk")
+  providerConfig   ProviderConfig              @relation(fields: [providerConfigId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "push_subscriptions_provider_config_fk")
   deliveryAttempts DeliveryAttempt[]
   batchRecipients  DeliveryBatchRecipient[]
   events           NotificationEvent[]
+  migrationRecords MigrationRecord[]
+  migrationCohorts MigrationCohortAssignment[]
+  migrationLedger  MigrationSendLedger[]
 
   @@map("push_subscriptions")
 }
@@ -690,6 +744,7 @@ model Notification {
   batchRecipients  DeliveryBatchRecipient[]
   events           NotificationEvent[]
   metricsDaily     NotificationMetricsDaily[]
+  migrationLedger  MigrationSendLedger[]
 
   @@index([organizationId, status, createdAt(sort: Desc)], map: "notifications_org_status_created_idx")
   @@index([priority, createdAt(sort: Desc)], map: "notifications_priority_created_idx")
@@ -1095,4 +1150,199 @@ model SecurityEvent {
   acknowledgedBy User?         @relation("SecurityEventAcknowledger", fields: [acknowledgedByUserId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "security_events_acknowledged_by_fk")
 
   @@map("security_events")
+}
+
+model MigrationImport {
+  id                 String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId     String                @map("organization_id") @db.Uuid
+  environment        DeviceEnvironment
+  sourceChecksum     String                @map("source_checksum") @db.Char(64)
+  sourceFormat       String                @map("source_format") @db.VarChar(16)
+  sourceLabel        String?               @map("source_label") @db.VarChar(255)
+  status             MigrationImportStatus @default(PENDING)
+  dryRun             Boolean               @default(true) @map("dry_run")
+  strictMode         Boolean               @default(true) @map("strict_mode")
+  chunkSize          Int                   @default(500) @map("chunk_size")
+  checkpointRecordId String?               @map("checkpoint_record_id") @db.VarChar(190)
+  processedCount     Int                   @default(0) @map("processed_count")
+  importedCount      Int                   @default(0) @map("imported_count")
+  quarantinedCount   Int                   @default(0) @map("quarantined_count")
+  duplicateCount     Int                   @default(0) @map("duplicate_count")
+  summary            Json                  @default("{}") @db.JsonB
+  startedAt          DateTime?             @map("started_at") @db.Timestamptz(6)
+  completedAt        DateTime?             @map("completed_at") @db.Timestamptz(6)
+  createdAt          DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization Organization          @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_imports_organization_fk")
+  records      MigrationRecord[]
+  quarantine   MigrationQuarantine[]
+
+  @@unique([organizationId, environment, sourceChecksum, dryRun], map: "migration_imports_source_uq")
+  @@index([organizationId, environment, createdAt(sort: Desc)], map: "migration_imports_org_env_idx")
+  @@map("migration_imports")
+}
+
+model MigrationRecord {
+  id                      String                        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  importId                String                        @map("import_id") @db.Uuid
+  organizationId          String                        @map("organization_id") @db.Uuid
+  environment             DeviceEnvironment
+  sourceRecordId          String                        @map("source_record_id") @db.VarChar(190)
+  identityFingerprint     String                        @map("identity_fingerprint") @db.Char(64)
+  platform                PlatformType?
+  classification          MigrationRecordClassification
+  reasonCodes             String[]                      @default([]) @map("reason_codes")
+  deviceId                String?                       @map("device_id") @db.Uuid
+  pushSubscriptionId      String?                       @map("push_subscription_id") @db.Uuid
+  externalUserFingerprint String?                       @map("external_user_fingerprint") @db.Char(64)
+  appVersion              String?                       @map("app_version") @db.VarChar(64)
+  locale                  String?                       @db.VarChar(16)
+  recordTimestamp         DateTime?                     @map("record_timestamp") @db.Timestamptz(6)
+  sanitizedMetadata       Json                          @default("{}") @map("sanitized_metadata") @db.JsonB
+  reconciledAt            DateTime?                     @map("reconciled_at") @db.Timestamptz(6)
+  createdAt               DateTime                      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt               DateTime                      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  import           MigrationImport   @relation(fields: [importId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_records_import_fk")
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_records_organization_fk")
+  device           Device?           @relation(fields: [deviceId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "migration_records_device_fk")
+  pushSubscription PushSubscription? @relation(fields: [pushSubscriptionId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "migration_records_subscription_fk")
+
+  @@unique([importId, sourceRecordId], map: "migration_records_source_uq")
+  @@index([organizationId, environment, classification], map: "migration_records_coverage_idx")
+  @@index([identityFingerprint], map: "migration_records_identity_idx")
+  @@index([sanitizedMetadata], type: Gin, map: "migration_records_metadata_gin")
+  @@map("migration_records")
+}
+
+model MigrationQuarantine {
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  importId            String   @map("import_id") @db.Uuid
+  sourceRecordId      String   @map("source_record_id") @db.VarChar(190)
+  identityFingerprint String?  @map("identity_fingerprint") @db.Char(64)
+  errorCodes          String[] @map("error_codes")
+  sanitizedExcerpt    Json     @default("{}") @map("sanitized_excerpt") @db.JsonB
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  import MigrationImport @relation(fields: [importId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_quarantine_import_fk")
+
+  @@unique([importId, sourceRecordId], map: "migration_quarantine_source_uq")
+  @@index([importId, createdAt], map: "migration_quarantine_import_idx")
+  @@map("migration_quarantine")
+}
+
+model MigrationRoutingConfig {
+  id                    String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId        String               @map("organization_id") @db.Uuid
+  environment           DeviceEnvironment
+  mode                  MigrationRoutingMode @default(LEGACY_ONLY)
+  canaryPercentage      Int                  @default(0) @map("canary_percentage")
+  emergencyPaused       Boolean              @default(false) @map("emergency_paused")
+  maxAudience           Int                  @default(1000) @map("max_audience")
+  acceptanceThresholds  Json                 @default("{}") @map("acceptance_thresholds") @db.JsonB
+  rollbackWindowEndsAt  DateTime?            @map("rollback_window_ends_at") @db.Timestamptz(6)
+  legacySecretReference String?              @map("legacy_secret_reference") @db.VarChar(500)
+  changedByUserId       String?              @map("changed_by_user_id") @db.Uuid
+  version               Int                  @default(1)
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  organization  Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_routing_configs_organization_fk")
+  changedBy     User?                   @relation("MigrationRoutingChangedBy", fields: [changedByUserId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "migration_routing_configs_changed_by_fk")
+  cutoverEvents MigrationCutoverEvent[]
+
+  @@unique([organizationId, environment], map: "migration_routing_configs_org_env_uq")
+  @@map("migration_routing_configs")
+}
+
+model MigrationCohortAssignment {
+  id                  String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId      String            @map("organization_id") @db.Uuid
+  environment         DeviceEnvironment
+  identityFingerprint String            @map("identity_fingerprint") @db.Char(64)
+  deviceId            String?           @map("device_id") @db.Uuid
+  pushSubscriptionId  String?           @map("push_subscription_id") @db.Uuid
+  bucket              Int               @db.SmallInt
+  internalTest        Boolean           @default(false) @map("internal_test")
+  assignedAt          DateTime          @default(now()) @map("assigned_at") @db.Timestamptz(6)
+
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_cohort_assignments_organization_fk")
+  device           Device?           @relation(fields: [deviceId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "migration_cohort_assignments_device_fk")
+  pushSubscription PushSubscription? @relation(fields: [pushSubscriptionId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "migration_cohort_assignments_subscription_fk")
+
+  @@unique([organizationId, environment, identityFingerprint], map: "migration_cohort_assignments_identity_uq")
+  @@index([organizationId, environment, bucket], map: "migration_cohort_assignments_bucket_idx")
+  @@map("migration_cohort_assignments")
+}
+
+model MigrationSendLedger {
+  id                    String                    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId        String                    @map("organization_id") @db.Uuid
+  environment           DeviceEnvironment
+  notificationId        String                    @map("notification_id") @db.Uuid
+  pushSubscriptionId    String                    @map("push_subscription_id") @db.Uuid
+  identityFingerprint   String                    @map("identity_fingerprint") @db.Char(64)
+  logicalNotificationId String                    @map("logical_notification_id") @db.Uuid
+  deduplicationKey      String                    @map("deduplication_key") @db.Char(64)
+  provider              MigrationDeliveryProvider
+  cohortPercentage      Int                       @map("cohort_percentage")
+  cohortBucket          Int                       @map("cohort_bucket") @db.SmallInt
+  status                String                    @default("assigned") @db.VarChar(32)
+  assignedAt            DateTime                  @default(now()) @map("assigned_at") @db.Timestamptz(6)
+  completedAt           DateTime?                 @map("completed_at") @db.Timestamptz(6)
+
+  organization     Organization     @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_send_ledger_organization_fk")
+  notification     Notification     @relation(fields: [notificationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_send_ledger_notification_fk")
+  pushSubscription PushSubscription @relation(fields: [pushSubscriptionId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_send_ledger_subscription_fk")
+
+  @@unique([organizationId, logicalNotificationId, identityFingerprint], map: "migration_send_ledger_logical_identity_uq")
+  @@unique([deduplicationKey], map: "migration_send_ledger_dedupe_uq")
+  @@index([notificationId, provider, status], map: "migration_send_ledger_notification_idx")
+  @@map("migration_send_ledger")
+}
+
+model MigrationAcceptanceEvidence {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  organizationId    String            @map("organization_id") @db.Uuid
+  environment       DeviceEnvironment
+  cohortPercentage  Int               @map("cohort_percentage")
+  accepted          Boolean
+  reviewedBy        String            @map("reviewed_by") @db.VarChar(190)
+  metrics           Json              @db.JsonB
+  gateResults       Json              @map("gate_results") @db.JsonB
+  evidenceReference String            @map("evidence_reference") @db.VarChar(500)
+  reviewedAt        DateTime          @map("reviewed_at") @db.Timestamptz(6)
+  createdAt         DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_acceptance_evidence_organization_fk")
+
+  @@unique([organizationId, environment, cohortPercentage, reviewedAt], map: "migration_acceptance_evidence_review_uq")
+  @@index([organizationId, environment, cohortPercentage, accepted], map: "migration_acceptance_evidence_gate_idx")
+  @@map("migration_acceptance_evidence")
+}
+
+model MigrationCutoverEvent {
+  id                 String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  routingConfigId    String               @map("routing_config_id") @db.Uuid
+  organizationId     String               @map("organization_id") @db.Uuid
+  environment        DeviceEnvironment
+  actorUserId        String               @map("actor_user_id") @db.Uuid
+  action             String               @db.VarChar(80)
+  previousMode       MigrationRoutingMode @map("previous_mode")
+  nextMode           MigrationRoutingMode @map("next_mode")
+  previousPercentage Int                  @map("previous_percentage")
+  nextPercentage     Int                  @map("next_percentage")
+  reason             String               @db.VarChar(1000)
+  stepUpEvidenceHash String               @map("step_up_evidence_hash") @db.Char(64)
+  readinessSnapshot  Json                 @map("readiness_snapshot") @db.JsonB
+  affectedCounts     Json                 @default("{}") @map("affected_counts") @db.JsonB
+  createdAt          DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  routingConfig MigrationRoutingConfig @relation(fields: [routingConfigId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_cutover_events_routing_fk")
+  organization  Organization           @relation(fields: [organizationId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_cutover_events_organization_fk")
+  actorUser     User                   @relation("MigrationCutoverActor", fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "migration_cutover_events_actor_fk")
+
+  @@index([organizationId, environment, createdAt(sort: Desc)], map: "migration_cutover_events_org_env_idx")
+  @@map("migration_cutover_events")
 }

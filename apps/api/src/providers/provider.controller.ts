@@ -154,6 +154,27 @@ export class SdkController {
   }
 
   @Public()
+  @Get('migration-state')
+  public migrationState(
+    @Query('installationId') installationId: string | undefined,
+    @Query('environment') environment: string | undefined,
+    @Req() request: FastifyRequest,
+  ) {
+    sdkOrigin(request, this.config);
+    if (!installationId || !['development', 'staging', 'production'].includes(environment ?? '')) {
+      throw new NotificationError(
+        'MIGRATION_STATE_INPUT_INVALID',
+        400,
+        'Installation and environment are required.',
+      );
+    }
+    return this.devices.migrationState(
+      installationId,
+      environment as 'development' | 'staging' | 'production',
+    );
+  }
+
+  @Public()
   @Put('devices/:installationId/topics')
   public topics(
     @Param('installationId') installationId: string,

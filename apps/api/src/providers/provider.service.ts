@@ -382,6 +382,59 @@ export class DeviceService {
     });
   }
 
+  public async migrationState(
+    installationId: string,
+    environment: 'development' | 'staging' | 'production',
+  ) {
+    const result = await this.database.query<{
+      mode: 'legacy_only' | 'shadow' | 'canary' | 'new_platform_only' | 'emergency_rollback';
+      cohort_percentage: number;
+      classification:
+        | 'directly_reconcilable'
+        | 'requires_browser_resubscription'
+        | 'requires_manual_review'
+        | null;
+      permission: string | null;
+    }>(
+      `SELECT
+         COALESCE(rc.mode,'legacy_only'::migration_routing_mode) mode,
+         COALESCE(rc.canary_percentage,0)::int cohort_percentage,
+         CASE
+           WHEN mr.classification='directly_reconcilable'
+             THEN 'directly_reconcilable'
+           WHEN mr.classification='requires_browser_resubscription'
+             THEN 'requires_browser_resubscription'
+           ELSE 'requires_manual_review'
+         END classification,
+         ps.permission
+       FROM organizations o
+       LEFT JOIN devices d
+         ON d.organization_id=o.id AND d.installation_id=$2
+        AND d.environment=$3 AND d.deleted_at IS NULL
+       LEFT JOIN push_subscriptions ps
+         ON ps.device_id=d.id AND ps.platform='web' AND ps.deleted_at IS NULL
+       LEFT JOIN migration_routing_configs rc
+         ON rc.organization_id=o.id AND rc.environment=$3
+       LEFT JOIN migration_records mr
+         ON mr.organization_id=o.id AND mr.environment=$3
+        AND mr.identity_fingerprint=
+          encode(digest(o.id::text || ':' || $2,'sha256'),'hex')
+       WHERE o.slug=$1 AND o.status='active' AND o.deleted_at IS NULL
+       ORDER BY mr.updated_at DESC NULLS LAST,ps.updated_at DESC NULLS LAST
+       LIMIT 1`,
+      [this.config.SDK_ORGANIZATION_SLUG, installationId, environment],
+    );
+    const row = result.rows[0];
+    const compatibility = row?.classification ?? 'requires_manual_review';
+    return {
+      mode: row?.mode ?? 'legacy_only',
+      cohortPercentage: row?.cohort_percentage ?? 0,
+      compatibility,
+      requiresResubscription: compatibility === 'requires_browser_resubscription',
+      softPromptAllowed: row?.permission !== 'denied',
+    };
+  }
+
   private async organizationId(client: PoolClient): Promise<string> {
     const result = await client.query<OrganizationRow>(
       `SELECT id FROM organizations

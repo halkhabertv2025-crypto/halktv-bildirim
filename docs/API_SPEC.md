@@ -910,6 +910,17 @@ The NestJS application must:
 - Generate typed SDKs for TypeScript
 - Validate examples in CI
 
+Current implementation:
+
+- The checked-in OpenAPI 3.1 artifact is `apps/api/openapi/openapi.json`.
+- `pnpm openapi:generate` regenerates the artifact from NestJS route metadata.
+- `pnpm openapi:check` fails when the checked-in artifact is stale.
+- Internal health/metrics paths and test-only controllers are excluded.
+- `GET /api/openapi.json` is public outside production. In production it uses
+  the normal JWT/API-key guard and requires `settings.manage` or `audit.read`.
+- Request bodies and standard error envelopes are added without serializing
+  passwords, tokens, push endpoints, encryption material or secret references.
+
 ---
 
 ## 20. Codex Implementation Prompt

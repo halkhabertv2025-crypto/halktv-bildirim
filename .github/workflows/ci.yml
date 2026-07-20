@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: pulse_local
+          POSTGRES_USER: pulse_local
+          POSTGRES_PASSWORD: pulse_local
+        ports: ['55432:5432']
+        options: >-
+          --health-cmd "pg_isready -U pulse_local -d pulse_local"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ['56379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      DATABASE_URL: postgresql://pulse_local:pulse_local@127.0.0.1:55432/pulse_local
+      REDIS_URL: redis://127.0.0.1:56379
+      NODE_ENV: test
+      PUSH_PROVIDER_MODE: mock
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.7.0
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm audit:dependencies
+      - name: Generate test-only authentication keys
+        shell: bash
+        run: |
+          openssl genpkey -algorithm Ed25519 -out "$RUNNER_TEMP/jwt-private.pem"
+          openssl pkey -in "$RUNNER_TEMP/jwt-private.pem" -pubout -out "$RUNNER_TEMP/jwt-public.pem"
+          echo "JWT_PRIVATE_KEY_PATH=$RUNNER_TEMP/jwt-private.pem" >> "$GITHUB_ENV"
+          echo "JWT_PUBLIC_KEY_PATH=$RUNNER_TEMP/jwt-public.pem" >> "$GITHUB_ENV"
+          echo "JWT_ISSUER=https://ci.example.test" >> "$GITHUB_ENV"
+          echo "JWT_AUDIENCE=pulse-ci" >> "$GITHUB_ENV"
+          echo "JWT_KEY_ID=ci-ephemeral" >> "$GITHUB_ENV"
+          echo "PASSWORD_PEPPER=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "REFRESH_TOKEN_HMAC_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "MFA_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$GITHUB_ENV"
+          echo "MFA_RECOVERY_HMAC_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "API_KEY_HMAC_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "SUBSCRIPTION_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')" >> "$GITHUB_ENV"
+          echo "NOTIFICATION_EVENT_HMAC_SECRET=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "ALLOWED_ADMIN_ORIGINS=https://admin.ci.example.test" >> "$GITHUB_ENV"
+      - run: pnpm --filter @pulse/database prisma:format
+      - run: pnpm --filter @pulse/database prisma:validate
+      - run: pnpm db:migrate
+      - run: pnpm --filter @pulse/database exec prisma migrate status
+      - run: pnpm db:seed
+      - run: pnpm migration:test:unit
+      - run: pnpm migration:test:integration
+      - run: pnpm cutover:test:workflow
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm openapi:check
+      - run: pnpm test
+      - run: pnpm test:integration
+      - run: pnpm --filter @pulse/admin exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+      - run: pnpm build
+      - run: pnpm format:check
+      - run: git diff --check
+      - run: pnpm credential:scan
+      - name: Build deployment images without provider access
+        run: |
+          docker build -f apps/api/Dockerfile --build-arg VCS_REF="$GITHUB_SHA" -t pulse-api:ci .
+          docker build -f apps/worker/Dockerfile --build-arg VCS_REF="$GITHUB_SHA" -t pulse-worker:ci .
+          docker build -f apps/admin/Dockerfile --build-arg VCS_REF="$GITHUB_SHA" --build-arg NEXT_PUBLIC_API_BASE_URL=https://api.ci.example.test/api/v1 --build-arg NEXT_PUBLIC_ENVIRONMENT=staging -t pulse-admin:ci .
+      - name: Scan API image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: pulse-api:ci
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - name: Scan worker image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: pulse-worker:ci
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - name: Scan Admin image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: pulse-admin:ci
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - name: Validate staging and production Compose models
+        shell: bash
+        run: |
+          sh scripts/ci/create-test-secrets.sh deploy/secrets/ci
+          SECRETS_DIRECTORY=./deploy/secrets/ci docker compose -f compose.yml -f docker-compose.staging.yml config --quiet
+          SECRETS_DIRECTORY=./deploy/secrets/ci docker compose -f compose.yml -f docker-compose.prod.yml config --quiet

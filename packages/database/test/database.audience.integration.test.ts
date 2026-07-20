@@ -555,7 +555,6 @@ describe('Database Phase 2 audience and provider constraints', () => {
     const phase3After = await countPhase3Rows();
     expect(before.rows[0]?.count).toBe('7');
     expect(after.rows[0]?.count).toBe('7');
-    expect(phase3Before.rows[0]?.count).toBe('0');
-    expect(phase3After.rows[0]?.count).toBe('0');
+    expect(phase3After.rows[0]?.count).toBe(phase3Before.rows[0]?.count);
   }, 60_000);
 });

@@ -81,9 +81,13 @@ export async function subscribe(
   registration: ServiceWorkerRegistration,
   vapidPublicKey: string,
   notification: Pick<typeof Notification, 'permission' | 'requestPermission'> = Notification,
+  permissionContext: Readonly<{ userInitiated: boolean }> = { userInitiated: false },
 ): Promise<PushSubscription> {
   const existing = await getExistingSubscription(registration);
   if (existing) return existing;
+  if (notification.permission !== 'granted' && !permissionContext.userInitiated) {
+    throw new Error('PERMISSION_REQUEST_REQUIRES_USER_GESTURE');
+  }
   const permission =
     notification.permission === 'granted' ? 'granted' : await notification.requestPermission();
   if (permission !== 'granted') {
@@ -93,6 +97,69 @@ export async function subscribe(
     userVisibleOnly: true,
     applicationServerKey: vapidKeyToBytes(vapidPublicKey),
   });
+}
+
+export type WebMigrationCompatibility =
+  'directly_reconcilable' | 'requires_browser_resubscription' | 'requires_manual_review';
+
+export interface WebMigrationState {
+  readonly mode: 'legacy_only' | 'shadow' | 'canary' | 'new_platform_only' | 'emergency_rollback';
+  readonly cohortPercentage: number;
+  readonly compatibility: WebMigrationCompatibility;
+  readonly requiresResubscription: boolean;
+  readonly softPromptAllowed: boolean;
+}
+
+export function classifyWebMigrationCompatibility(input: {
+  readonly hasExistingSubscription: boolean;
+  readonly currentOrigin?: string;
+  readonly expectedOrigin?: string;
+  readonly currentServiceWorkerPath?: string;
+  readonly expectedServiceWorkerPath?: string;
+  readonly currentServiceWorkerScope?: string;
+  readonly expectedServiceWorkerScope?: string;
+}): WebMigrationCompatibility {
+  if (!input.hasExistingSubscription) return 'requires_browser_resubscription';
+  if (
+    (input.expectedOrigin && input.currentOrigin !== input.expectedOrigin) ||
+    (input.expectedServiceWorkerPath &&
+      input.currentServiceWorkerPath !== input.expectedServiceWorkerPath) ||
+    (input.expectedServiceWorkerScope &&
+      input.currentServiceWorkerScope !== input.expectedServiceWorkerScope)
+  ) {
+    return 'requires_browser_resubscription';
+  }
+  if (!input.currentOrigin || !input.currentServiceWorkerPath || !input.currentServiceWorkerScope) {
+    return 'requires_manual_review';
+  }
+  return 'directly_reconcilable';
+}
+
+export function shouldOfferMigrationSoftPrompt(input: {
+  readonly permission: NotificationPermission;
+  readonly userInitiated: boolean;
+  readonly dismissedAt?: number;
+  readonly now?: number;
+  readonly cooldownMs?: number;
+}): boolean {
+  if (!input.userInitiated || input.permission === 'denied' || input.permission === 'granted') {
+    return false;
+  }
+  if (input.dismissedAt === undefined) return true;
+  return (
+    (input.now ?? Date.now()) - input.dismissedAt >= (input.cooldownMs ?? 7 * 24 * 60 * 60 * 1000)
+  );
+}
+
+export async function getMigrationState(
+  installationId: string,
+  config: Pick<WebPushSdkConfig, 'apiBaseUrl' | 'environment' | 'fetch'>,
+): Promise<WebMigrationState> {
+  return jsonRequest(
+    config.fetch ?? fetch,
+    `${config.apiBaseUrl}/api/v1/sdk/migration-state?installationId=${encodeURIComponent(installationId)}&environment=${encodeURIComponent(config.environment)}`,
+    { method: 'GET' },
+  ) as Promise<WebMigrationState>;
 }
 
 async function jsonRequest(

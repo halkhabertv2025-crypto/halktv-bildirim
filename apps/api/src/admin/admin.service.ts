@@ -218,6 +218,76 @@ export class AdminService {
     return { data: result.rows };
   }
 
+  public async migrationOverview(actor: PermissionContext) {
+    const result = await this.database.query(
+      `SELECT
+        COALESCE(rc.environment,'production'::device_environment) environment,
+        COALESCE(rc.mode,'legacy_only'::migration_routing_mode) mode,
+        COALESCE(rc.canary_percentage,0)::int AS "cohortPercentage",
+        COALESCE(rc.emergency_paused,false) AS "emergencyPaused",
+        (SELECT count(*)::int FROM migration_records mr
+          WHERE mr.organization_id=$1) AS "totalLegacyRecords",
+        (SELECT count(*)::int FROM migration_records mr
+          WHERE mr.organization_id=$1 AND mr.reconciled_at IS NOT NULL) AS "reconciledRecords",
+        (SELECT count(*)::int FROM push_subscriptions ps
+          WHERE ps.organization_id=$1 AND ps.status='active' AND ps.deleted_at IS NULL)
+          AS "activeNewSubscriptions",
+        (SELECT count(*)::int FROM migration_records mr
+          WHERE mr.organization_id=$1
+            AND mr.classification='requires_application_reregistration')
+          AS "mobileReregistrationRequired",
+        (SELECT count(*)::int FROM migration_records mr
+          WHERE mr.organization_id=$1
+            AND mr.classification='requires_browser_resubscription')
+          AS "webResubscriptionRequired",
+        (SELECT count(*)::int FROM migration_records mr
+          WHERE mr.organization_id=$1 AND mr.platform='web' AND mr.reconciled_at IS NOT NULL)
+          AS "webReconciled",
+        (SELECT count(*)::int FROM migration_records mr
+          WHERE mr.organization_id=$1 AND mr.classification IN ('invalid','duplicate'))
+          AS "invalidOrDuplicate",
+        (SELECT count(*)::int FROM migration_quarantine mq
+          JOIN migration_imports mi ON mi.id=mq.import_id
+          WHERE mi.organization_id=$1) AS "unresolvedMigrationErrors",
+        COALESCE((SELECT jsonb_object_agg(platform,total)
+          FROM (SELECT platform::text,count(*)::int total FROM migration_records
+            WHERE organization_id=$1 GROUP BY platform) distribution),'{}'::jsonb)
+          AS "platformDistribution",
+        COALESCE((SELECT jsonb_object_agg(app_version,total)
+          FROM (SELECT app_version,count(*)::int total FROM migration_records
+            WHERE organization_id=$1 AND app_version IS NOT NULL GROUP BY app_version) versions),
+          '{}'::jsonb) AS "appVersionDistribution",
+        (SELECT count(*)::int FROM migration_send_ledger ml
+          WHERE ml.organization_id=$1 AND ml.provider='new_platform'
+            AND ml.status='accepted') AS "newPlatformAccepted",
+        (SELECT count(*)::int FROM migration_send_ledger ml
+          WHERE ml.organization_id=$1 AND ml.provider='new_platform'
+            AND ml.status='failed') AS "newPlatformFailed"
+       FROM (SELECT 1) seed
+       LEFT JOIN LATERAL (
+         SELECT * FROM migration_routing_configs
+          WHERE organization_id=$1
+          ORDER BY (environment='production') DESC LIMIT 1
+       ) rc ON true`,
+      [actor.organizationId],
+    );
+    const evidence = await this.database.query(
+      `SELECT cohort_percentage AS "cohortPercentage",accepted,gate_results AS "gateResults",
+              evidence_reference AS "evidenceReference",reviewed_at AS "reviewedAt"
+         FROM migration_acceptance_evidence
+        WHERE organization_id=$1 ORDER BY reviewed_at DESC LIMIT 10`,
+      [actor.organizationId],
+    );
+    return {
+      ...(result.rows[0] ?? {}),
+      acceptanceEvidence: evidence.rows,
+      semantics: {
+        accepted: 'Provider acceptance is not confirmed device delivery.',
+        openedClicked: 'Compared only where event semantics and attribution windows match.',
+      },
+    };
+  }
+
   private async audit(
     client: PoolClient,
     actor: PermissionContext,

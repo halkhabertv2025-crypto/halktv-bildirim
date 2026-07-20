@@ -509,4 +509,77 @@ Requirements:
 - Never commit production credentials or service-account JSON.
 ```
 
+## 24. Implemented staging/production topology
+
+The repository uses Nginx as the documented reverse-proxy option. `compose.yml`
+is the base model; `docker-compose.staging.yml` and
+`docker-compose.prod.yml` remove the local PostgreSQL/Redis host ports and make
+the reverse proxy the only published service. `data` is an internal Docker
+network. API and Admin also share the `edge` network with Nginx; the worker has
+no edge access.
+
+Runtime containers use immutable compiled artifacts, UID/GID 10001, read-only
+root filesystems, a bounded `/tmp`, dropped capabilities, `no-new-privileges`,
+health checks, resource limits, and restart policies. Nginx adds request/proxy
+headers, body limits, endpoint-specific rate limits, security headers, and
+production HSTS/CSP. TLS certificates are deliberately external; terminate TLS
+at the approved load balancer or mount separately reviewed certificates in a
+future change.
+
+### Startup order
+
+1. PostgreSQL and Redis become healthy.
+2. The single `migrate` service runs `prisma migrate deploy` and exits.
+3. Migration verification confirms no incomplete rows.
+4. API and worker become ready.
+5. Admin confirms internal API reachability.
+6. Nginx becomes healthy and receives traffic.
+
+Never run `prisma migrate dev` or reset a staging/production database.
+
+### Health and operational output
+
+- API: `/api/v1/health/live`, `/api/v1/health/ready`
+- Worker: private port 3002 at `/health/live`, `/health/ready`
+- Admin: `/api/health/live`, `/api/health/ready`
+- API/worker metrics: `/api/v1/internal/metrics` and private worker
+  `/internal/metrics`
+- Prometheus exposition: `/api/v1/internal/prometheus` and private worker
+  `/internal/prometheus`
+
+Liveness is process-only. Readiness checks PostgreSQL, applied migrations,
+Redis, queue registration, and sanitized provider metadata. It never calls FCM
+or a Web Push endpoint. Internal metrics expose queue counts, outbox backlog,
+schedule lag, dead letters, and dependency state; API request logs provide
+latency/error observations. Reverse proxy routing does not publish either
+internal metrics path.
+
+The optional `observability` Compose profile runs Prometheus and Grafana on the
+private service network. Prometheus reads `deploy/prometheus/prometheus.yml`;
+Grafana provisions the Prometheus datasource and the starter Pulse overview
+dashboard from `deploy/grafana/`. Local host bindings are restricted to
+`127.0.0.1:59090` and `127.0.0.1:53000`. Grafana's administrator password is a
+Docker secret and must not be placed in Compose environment variables.
+
+Structured logs are JSON in staging/production. Passwords, authorization,
+cookies, JWT/API tokens, push endpoints/keys, private keys, and ciphertext are
+redacted. Operators must use request, organization, notification, job, and batch
+IDs rather than secret-bearing payloads for correlation.
+
+### Validation and acceptance
+
+`pnpm staging:verify` performs fail-fast environment, placeholder, URL/origin,
+service-worker, provider-reference, encryption/HMAC, PostgreSQL, migrations,
+Redis, queue, health, and optional test-recipient checks without printing
+values. `pnpm staging:smoke` is never automatic: it requires staging, real
+staging providers, an organization ID, a marked test subscription, an
+authenticated token, and the exact confirmation phrase.
+
+Use the release, rollback, backup, rotation, migration, and acceptance documents
+in this directory. OneSignal inventory/import/reconciliation and cutover
+controls are implemented, but executing real cohorts, changing production
+traffic, decommissioning OneSignal, DNS/certificate changes, production
+broadcasts, and live provider tests require pre-existing protected credentials,
+recorded evidence, and explicit human operations/security approval.
+
 **End of document**

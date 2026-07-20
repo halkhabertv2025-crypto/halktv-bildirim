@@ -8,18 +8,27 @@ import { NotificationError } from './notification.types.js';
 
 @Injectable()
 export class OperationsService implements OnModuleDestroy {
-  private readonly queues: readonly Queue[];
+  private queues: readonly Queue[] | undefined;
   public constructor(
-    @Inject(APP_CONFIG) config: AuthConfig,
+    @Inject(APP_CONFIG) private readonly config: AuthConfig,
     private readonly database: DatabaseService,
-  ) {
-    const connection = { url: config.REDIS_URL };
-    this.queues = NOTIFICATION_QUEUES.map((name) => new Queue(name, { connection }));
+  ) {}
+
+  private getQueues(): readonly Queue[] {
+    if (this.queues) return this.queues;
+    const connection = { url: this.config.REDIS_URL };
+    this.queues = NOTIFICATION_QUEUES.map((name) => {
+      const queue = new Queue(name, { connection });
+      queue.on('error', () => undefined);
+      return queue;
+    });
+    return this.queues;
   }
+
   public async queueHealth() {
     return {
       data: await Promise.all(
-        this.queues.map(async (queue) => ({
+        this.getQueues().map(async (queue) => ({
           name: queue.name,
           counts: await queue.getJobCounts('waiting', 'active', 'delayed', 'failed'),
         })),
@@ -79,6 +88,6 @@ export class OperationsService implements OnModuleDestroy {
     });
   }
   public async onModuleDestroy() {
-    await Promise.all(this.queues.map((queue) => queue.close()));
+    await Promise.all((this.queues ?? []).map((queue) => queue.close().catch(() => undefined)));
   }
 }

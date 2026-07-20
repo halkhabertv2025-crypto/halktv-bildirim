@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  classifyWebMigrationCompatibility,
   getExistingSubscription,
   getInstallationId,
+  getMigrationState,
   getPermissionState,
   isPushSupported,
   reconcileSubscription,
+  shouldOfferMigrationSoftPrompt,
   subscribe,
   trackNotificationEvent,
   unsubscribe,
@@ -45,9 +48,69 @@ describe('framework-independent Web Push SDK', () => {
     };
     const originalAtob = globalThis.atob;
     vi.stubGlobal('atob', () => String.fromCharCode(1, 2, 3));
-    await expect(subscribe(registration, 'AQID', notification)).resolves.toBe(created);
+    await expect(
+      subscribe(registration, 'AQID', notification, { userInitiated: true }),
+    ).resolves.toBe(created);
     expect(notification.requestPermission).toHaveBeenCalledOnce();
     vi.stubGlobal('atob', originalAtob);
+  });
+
+  it('blocks automatic permission requests and denied-user soft prompts', async () => {
+    const registration = {
+      pushManager: {
+        getSubscription: vi.fn().mockResolvedValue(null),
+        subscribe: vi.fn(),
+      },
+    } as unknown as ServiceWorkerRegistration;
+    const notification = {
+      permission: 'default' as const,
+      requestPermission: vi.fn(),
+    };
+    await expect(subscribe(registration, 'AQID', notification)).rejects.toThrow(
+      'PERMISSION_REQUEST_REQUIRES_USER_GESTURE',
+    );
+    expect(notification.requestPermission).not.toHaveBeenCalled();
+    expect(shouldOfferMigrationSoftPrompt({ permission: 'denied', userInitiated: true })).toBe(
+      false,
+    );
+  });
+
+  it('requires proven origin and Service Worker compatibility', async () => {
+    expect(
+      classifyWebMigrationCompatibility({
+        hasExistingSubscription: true,
+        currentOrigin: 'https://www.example.test',
+        expectedOrigin: 'https://www.example.test',
+        currentServiceWorkerPath: '/push-service-worker.js',
+        expectedServiceWorkerPath: '/push-service-worker.js',
+        currentServiceWorkerScope: '/',
+        expectedServiceWorkerScope: '/',
+      }),
+    ).toBe('directly_reconcilable');
+    expect(
+      classifyWebMigrationCompatibility({
+        hasExistingSubscription: true,
+        currentOrigin: 'https://other.example.test',
+        expectedOrigin: 'https://www.example.test',
+      }),
+    ).toBe('requires_browser_resubscription');
+    const fetcher = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          mode: 'shadow',
+          cohortPercentage: 0,
+          compatibility: 'requires_manual_review',
+          requiresResubscription: false,
+          softPromptAllowed: true,
+        }),
+    });
+    await getMigrationState('synthetic-installation', {
+      apiBaseUrl: 'https://api.example.test',
+      environment: 'staging',
+      fetch: fetcher,
+    });
+    expect(String(fetcher.mock.calls[0]?.[0])).toContain('environment=staging');
   });
 
   it('keeps an installation ID stable and reconciles without exposing secrets', async () => {

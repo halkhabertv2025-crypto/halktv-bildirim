@@ -67,3 +67,12 @@ if it is not already available.
 Production requires TLS, secure cookies, exact CORS origins, production
 cryptographic secrets, a real external secret store, and an independently
 reviewed role assignment.
+
+## Production container and readiness
+
+The Admin image is a Next.js standalone production build running as UID 10001.
+`GET /api/health/live` checks the Admin process. `GET /api/health/ready` performs
+a short server-side request to the internal API readiness endpoint and returns
+only `reachable`, `not_ready`, or `unreachable`; it never relays dependency or
+secret details. Public API URL values are compiled into the browser bundle, so
+the Admin image must be rebuilt for each public staging/production API origin.

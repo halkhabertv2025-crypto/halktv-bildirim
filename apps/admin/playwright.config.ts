@@ -19,6 +19,7 @@ export default defineConfig({
     reuseExistingServer: true,
     timeout: 120_000,
     env: {
+      NODE_ENV: 'development',
       NEXT_PUBLIC_API_BASE_URL: 'http://localhost:3000/api/v1',
       NEXT_PUBLIC_APP_NAME: 'Pulse E2E',
       NEXT_PUBLIC_ENVIRONMENT: 'development',

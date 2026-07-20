@@ -7,6 +7,14 @@ dead-letter, idempotency, audit, and security-event schema. PostgreSQL is the du
 truth. This package does not implement notification delivery, webhook HTTP calls, provider network
 calls, BullMQ publication, API controllers, or Admin Panel behavior.
 
+The forward-only `20260718183000_onesignal_migration_cutover` migration adds
+sanitized import/checkpoint/quarantine state, deterministic cohort assignments,
+per-organization/environment routing configuration, an idempotent send ledger,
+acceptance evidence, and immutable cutover history. PostgreSQL triggers enforce
+tenant/environment consistency and block updates/deletes of cutover events.
+Migration tables never contain raw mobile tokens, browser endpoints, p256dh,
+auth values, Firebase credentials, VAPID private keys, or OneSignal REST keys.
+
 ## Local setup
 
 Use development-only values from the repository `.env.example` file. Never place production

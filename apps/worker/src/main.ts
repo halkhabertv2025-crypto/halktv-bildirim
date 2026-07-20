@@ -1,6 +1,9 @@
 import { MockPushProvider, type MockScenario } from '@pulse/shared';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { config as loadEnv } from 'dotenv';
 import { EngineRuntime } from './engine.js';
+import { createHealthServer } from './health-server.js';
 
 export { EngineRuntime } from './engine.js';
 
@@ -20,6 +23,23 @@ const mockScenarios: readonly MockScenario[] = [
   'unavailable',
   'permanent_payload_error',
 ];
+
+function log(
+  level: 'info' | 'error',
+  event: string,
+  fields: Readonly<Record<string, string | number | boolean>> = {},
+): void {
+  process.stdout.write(
+    `${JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level,
+      service: 'worker',
+      environment: process.env.NODE_ENV ?? 'development',
+      event,
+      ...fields,
+    })}\n`,
+  );
+}
 
 function mockScenario(value: string | undefined): MockScenario {
   const scenario = value ?? 'success';
@@ -85,22 +105,43 @@ export function createRuntime(environment: NodeJS.ProcessEnv = process.env): Eng
   });
 }
 
-loadEnv({ quiet: true });
+const sourceDirectory = dirname(fileURLToPath(import.meta.url));
+loadEnv({
+  path: [resolve(sourceDirectory, '../../../.env'), resolve(sourceDirectory, '../../../../.env')],
+  quiet: true,
+});
 if (process.env.NODE_ENV !== 'test') {
   const runtime = createRuntime();
-  void runtime.validateProviderConfiguration().then(() => {
-    runtime.start();
-    const outboxTimer = setInterval(() => void runtime.outbox.publish(), 1000);
-    const schedulerTimer = setInterval(
-      () => void runtime.scheduler.enqueueDue(),
-      Number(process.env.NOTIFICATION_SCHEDULER_INTERVAL_MS ?? 60_000),
-    );
-    const shutdown = async () => {
-      clearInterval(outboxTimer);
-      clearInterval(schedulerTimer);
-      await runtime.close();
-    };
-    process.once('SIGTERM', () => void shutdown());
-    process.once('SIGINT', () => void shutdown());
-  });
+  void runtime
+    .validateProviderConfiguration()
+    .then(() => {
+      runtime.start();
+      const healthServer = createHealthServer(runtime);
+      healthServer.listen(Number(process.env.WORKER_HEALTH_PORT ?? 3002), '0.0.0.0');
+      log('info', 'worker.started', { queueConsumers: 8 });
+      const outboxTimer = setInterval(() => void runtime.outbox.publish(), 1000);
+      const schedulerTimer = setInterval(
+        () => void runtime.scheduler.enqueueDue(),
+        Number(process.env.NOTIFICATION_SCHEDULER_INTERVAL_MS ?? 60_000),
+      );
+      const shutdown = async () => {
+        log('info', 'worker.shutdown_started');
+        clearInterval(outboxTimer);
+        clearInterval(schedulerTimer);
+        await new Promise<void>((resolve, reject) => {
+          healthServer.close((error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+        await runtime.close();
+        log('info', 'worker.shutdown_completed');
+      };
+      process.once('SIGTERM', () => void shutdown());
+      process.once('SIGINT', () => void shutdown());
+    })
+    .catch(() => {
+      log('error', 'worker.startup_failed', { errorCode: 'WORKER_CONFIGURATION_INVALID' });
+      process.exitCode = 1;
+    });
 }

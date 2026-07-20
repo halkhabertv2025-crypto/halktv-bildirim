@@ -11,3 +11,6 @@ allowBuilds:
   prisma: true
   protobufjs: true
   sharp: true
+
+ignoredBuiltDependencies:
+  - '@scarf/scarf'

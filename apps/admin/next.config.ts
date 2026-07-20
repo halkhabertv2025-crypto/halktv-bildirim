@@ -6,8 +6,14 @@ const scriptSource =
   process.env.NODE_ENV === 'development'
     ? "'self' 'unsafe-inline' 'unsafe-eval'"
     : "'self' 'unsafe-inline'";
+const standaloneOutput: Pick<NextConfig, 'output'> =
+  process.env.NEXT_OUTPUT === 'standalone' ? { output: 'standalone' } : {};
 
 const nextConfig: NextConfig = {
+  // Standalone output is enabled in the container build. Keeping local builds
+  // on Next's default output avoids platform-specific symlink restrictions on
+  // Windows while preserving the minimal production runtime image.
+  ...standaloneOutput,
   reactStrictMode: true,
   transpilePackages: ['@pulse/ui'],
   async headers() {

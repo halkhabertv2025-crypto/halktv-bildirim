@@ -10,6 +10,7 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch src/main.ts",
     "lint": "eslint src test",
+    "pretest": "pnpm --filter @pulse/shared build",
     "provider:test-fcm": "tsx src/provider-test.cli.ts fcm",
     "provider:test-webpush": "tsx src/provider-test.cli.ts web_push",
     "test": "vitest run --config ../../vitest.config.ts",

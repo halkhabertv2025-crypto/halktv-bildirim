@@ -4,6 +4,9 @@ dist/
 build/
 out/
 coverage/
+playwright-report/
+test-results/
+blob-report/
 .turbo/
 .vitest/
 packages/database/generated/
@@ -13,6 +16,9 @@ packages/database/generated/
 .env.local
 .env.production
 *.log
+backups/
+deploy/secrets/*
+!deploy/secrets/README.md
 
 # Prisma/local database
 *.db
@@ -23,3 +29,7 @@ packages/database/generated/
 .idea/
 .DS_Store
 Thumbs.db
+
+.env.staging.local
+
+.secrets/

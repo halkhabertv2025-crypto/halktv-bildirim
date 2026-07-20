@@ -64,3 +64,19 @@ device, subscription, provider, and provider-health routes remain permission pro
 Provider SDKs are imported only by the worker. The API fingerprints destinations and stores
 subscription values as A256GCM JWE envelopes. Provider tests require a marked test recipient,
 explicit confirmation and audit, and are disabled unless `PROVIDER_TEST_MODE=true`.
+
+## Container and health operation
+
+`apps/api/Dockerfile` builds compiled production output and runs it as UID 10001.
+The container entrypoint loads only explicit `*_FILE` secrets and never prints
+their values. SIGTERM is handled through Nest shutdown and the container has a
+process-only health check.
+
+- Liveness: `GET /api/v1/health/live`
+- Readiness: `GET /api/v1/health/ready`
+- Network-restricted metrics: `GET /api/v1/internal/metrics`
+
+Readiness fails for PostgreSQL, Prisma migration, Redis, or production provider
+metadata problems. It never contacts provider networks. In staging/production,
+Fastify emits structured JSON logs with credential, cookie, token, push
+destination, key, and ciphertext redaction.

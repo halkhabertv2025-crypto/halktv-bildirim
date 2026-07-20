@@ -161,6 +161,24 @@ interface DeadLetterRow {
   readonly resolved_at: string | null;
 }
 
+interface MigrationOverview {
+  readonly environment: string;
+  readonly mode: string;
+  readonly cohortPercentage: number;
+  readonly emergencyPaused: boolean;
+  readonly totalLegacyRecords: number;
+  readonly reconciledRecords: number;
+  readonly activeNewSubscriptions: number;
+  readonly mobileReregistrationRequired: number;
+  readonly webResubscriptionRequired: number;
+  readonly webReconciled: number;
+  readonly invalidOrDuplicate: number;
+  readonly unresolvedMigrationErrors: number;
+  readonly newPlatformAccepted: number;
+  readonly newPlatformFailed: number;
+  readonly semantics: Readonly<Record<string, string>>;
+}
+
 export function OperationsScreen() {
   const toast = useToast();
   const client = useQueryClient();
@@ -180,6 +198,10 @@ export function OperationsScreen() {
         signal,
       }),
   });
+  const migration = useQuery({
+    queryKey: ['operations', 'migration'],
+    queryFn: ({ signal }) => apiClient.get<MigrationOverview>('/migration/overview', { signal }),
+  });
   async function requeue(token: string) {
     if (!selected || reason.trim().length < 3) return;
     setBusy(true);
@@ -198,14 +220,18 @@ export function OperationsScreen() {
       setBusy(false);
     }
   }
-  if (queue.isLoading || dead.isLoading) return <PageSkeleton />;
-  const error = queue.error ?? dead.error;
+  if (queue.isLoading || dead.isLoading || migration.isLoading) return <PageSkeleton />;
+  const error = queue.error ?? dead.error ?? migration.error;
   if (error)
     return (
-      <QueryError error={error} retry={() => void Promise.all([queue.refetch(), dead.refetch()])} />
+      <QueryError
+        error={error}
+        retry={() => void Promise.all([queue.refetch(), dead.refetch(), migration.refetch()])}
+      />
     );
   const queues = queue.data?.data ?? [];
   const deadLetters = dead.data?.data ?? [];
+  const migrationData = migration.data;
   return (
     <>
       <PageHeader
@@ -213,9 +239,59 @@ export function OperationsScreen() {
         title="Operasyonlar"
         description="Kuyruklar salt-okunur izlenir; kurtarma talepleri denetimli API ve kalıcı outbox üzerinden yürür."
         actions={
-          <RefreshButton onClick={() => void Promise.all([queue.refetch(), dead.refetch()])} />
+          <RefreshButton
+            onClick={() => void Promise.all([queue.refetch(), dead.refetch(), migration.refetch()])}
+          />
         }
       />
+      {migrationData ? (
+        <>
+          <h2>OneSignal geçiş durumu</h2>
+          {migrationData.environment === 'production' ? (
+            <div className="inline-warning" role="alert">
+              Üretim yönlendirmesi · {migrationData.mode} · %{migrationData.cohortPercentage}
+              {migrationData.emergencyPaused ? ' · ACİL DURDURMA ETKİN' : ''}
+            </div>
+          ) : null}
+          <section className="metric-grid" aria-label="Geçiş kapsamı">
+            <Card>
+              <h3>Eski kayıt / içe aktarılan</h3>
+              <strong>
+                {migrationData.reconciledRecords} / {migrationData.totalLegacyRecords}
+              </strong>
+            </Card>
+            <Card>
+              <h3>Aktif yeni abonelik</h3>
+              <strong>{migrationData.activeNewSubscriptions}</strong>
+            </Card>
+            <Card>
+              <h3>Mobil yeniden kayıt gerekli</h3>
+              <strong>{migrationData.mobileReregistrationRequired}</strong>
+            </Card>
+            <Card>
+              <h3>Web yeniden abonelik gerekli</h3>
+              <strong>{migrationData.webResubscriptionRequired}</strong>
+            </Card>
+            <Card>
+              <h3>Web uzlaştırılan</h3>
+              <strong>{migrationData.webReconciled}</strong>
+            </Card>
+            <Card>
+              <h3>Geçersiz / mükerrer / hata</h3>
+              <strong>
+                {migrationData.invalidOrDuplicate} / {migrationData.unresolvedMigrationErrors}
+              </strong>
+            </Card>
+            <Card>
+              <h3>Yeni platform kabul / hata</h3>
+              <strong>
+                {migrationData.newPlatformAccepted} / {migrationData.newPlatformFailed}
+              </strong>
+              <small>{migrationData.semantics.accepted}</small>
+            </Card>
+          </section>
+        </>
+      ) : null}
       <section className="metric-grid" aria-label="Kuyruk sağlığı">
         {queues.map((item) => (
           <Card key={item.name}>

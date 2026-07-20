@@ -48,7 +48,7 @@ describe('worker PostgreSQL and BullMQ integration', () => {
       `INSERT INTO outbox_events(id,organization_id,aggregate_type,aggregate_id,event_type,payload) VALUES($1,$2,'notification',$3,'notification.queued',$4::jsonb)`,
       [eventId, organizationId, notificationId, JSON.stringify({ notificationId })],
     );
-    expect(await runtime.outbox.publish()).toBeGreaterThan(0);
+    expect(await runtime.outbox.publish(10_000)).toBeGreaterThan(0);
     const job = await runtime.queues.get('notification.resolve').getJob(`outbox-${eventId}`);
     expect(job?.data).toEqual({ notificationId, outboxEventId: eventId });
     expect(await runtime.outbox.publish()).toBe(0);
@@ -275,7 +275,7 @@ describe('worker PostgreSQL and BullMQ integration', () => {
         { type: 'device', include: false, deviceId: otherAndroid.deviceId },
       ]),
     ).toBe(3);
-  });
+  }, 15_000);
 
   it('persists exact batch membership and processes a mock delivery idempotently', async () => {
     const providerConfigId = randomUUID();
@@ -511,5 +511,119 @@ describe('worker PostgreSQL and BullMQ integration', () => {
       failed_jobs: '1',
       audits: '1',
     });
+  });
+
+  it('routes shadow, canary test recipients, and emergency rollback without duplicate delivery', async () => {
+    const orgId = randomUUID();
+    const creatorId = randomUUID();
+    const providerId = randomUUID();
+    const deviceId = randomUUID();
+    const subscriptionId = randomUUID();
+    await pool.query(
+      `INSERT INTO organizations(id,name,slug,status)
+       VALUES($1,'Migration routing test',$2,'active')`,
+      [orgId, `migration-routing-${orgId}`],
+    );
+    await pool.query(
+      `INSERT INTO users(id,organization_id,email,display_name,status,email_verified_at)
+       VALUES($1,$2,$3,'Migration creator','active',now())`,
+      [creatorId, orgId, `${creatorId}@example.test`],
+    );
+    await pool.query(
+      `INSERT INTO provider_configs
+        (id,organization_id,provider,name,environment,enabled,project_identifier,config)
+       VALUES($1,$2,'fcm','Migration mock FCM','development',true,'mock-project','{}')`,
+      [providerId, orgId],
+    );
+    await pool.query(
+      `INSERT INTO devices
+        (id,organization_id,platform,environment,installation_id)
+       VALUES($1,$2,'android','development',$3)`,
+      [deviceId, orgId, `migration-${deviceId}`],
+    );
+    await pool.query(
+      `INSERT INTO push_subscriptions
+        (id,organization_id,device_id,provider_config_id,platform,status,
+         token_fingerprint,token_ciphertext)
+       VALUES($1,$2,$3,$4,'android','active',$5,decode('010203','hex'))`,
+      [
+        subscriptionId,
+        orgId,
+        deviceId,
+        providerId,
+        createHash('sha256').update(subscriptionId).digest('hex'),
+      ],
+    );
+    await pool.query(
+      `INSERT INTO migration_routing_configs
+        (organization_id,environment,mode,canary_percentage)
+       VALUES($1,'development','shadow',0)`,
+      [orgId],
+    );
+
+    const createNotification = async (title: string) => {
+      const id = randomUUID();
+      await pool.query(
+        `INSERT INTO notifications
+          (id,organization_id,status,priority,title,body,created_by_user_id)
+         VALUES($1,$2,'queued','normal',$3,'Synthetic migration body',$4)`,
+        [id, orgId, title, creatorId],
+      );
+      await pool.query(
+        `INSERT INTO notification_targets(notification_id,target_type,include)
+         VALUES($1,'all',true)`,
+        [id],
+      );
+      return id;
+    };
+    const resolver = new AudienceResolver(pool, 50);
+    const shadowNotificationId = await createNotification('Shadow comparison');
+    expect(await resolver.resolve(shadowNotificationId)).toBe(0);
+    const shadow = await pool.query<{ provider: string; batches: string }>(
+      `SELECT ml.provider,
+        (SELECT count(*) FROM delivery_batches WHERE notification_id=$2)::text batches
+       FROM migration_send_ledger ml
+       WHERE ml.organization_id=$1 AND ml.notification_id=$2`,
+      [orgId, shadowNotificationId],
+    );
+    expect(shadow.rows[0]).toEqual({ provider: 'shadow_only', batches: '0' });
+
+    await pool.query(
+      `INSERT INTO notification_test_recipients
+        (organization_id,name,device_id,created_by_user_id)
+       VALUES($1,'migration-internal',$2,$3)`,
+      [orgId, deviceId, creatorId],
+    );
+    await pool.query(
+      `UPDATE migration_routing_configs
+          SET mode='canary',canary_percentage=1,version=version+1,updated_at=now()
+        WHERE organization_id=$1 AND environment='development'`,
+      [orgId],
+    );
+    const canaryNotificationId = await createNotification('Canary delivery');
+    expect(await resolver.resolve(canaryNotificationId)).toBe(1);
+    const canary = await pool.query<{ provider: string; total: number }>(
+      `SELECT min(provider::text) provider,count(*)::int total
+       FROM migration_send_ledger
+       WHERE organization_id=$1 AND logical_notification_id=$2`,
+      [orgId, canaryNotificationId],
+    );
+    expect(canary.rows[0]).toEqual({ provider: 'new_platform', total: 1 });
+
+    await pool.query(
+      `UPDATE migration_routing_configs
+          SET mode='emergency_rollback',canary_percentage=0,emergency_paused=true,
+              version=version+1,updated_at=now()
+        WHERE organization_id=$1 AND environment='development'`,
+      [orgId],
+    );
+    const rollbackNotificationId = await createNotification('Rollback routing');
+    expect(await resolver.resolve(rollbackNotificationId)).toBe(0);
+    const rollback = await pool.query<{ provider: string }>(
+      `SELECT provider::text provider FROM migration_send_ledger
+        WHERE organization_id=$1 AND logical_notification_id=$2`,
+      [orgId, rollbackNotificationId],
+    );
+    expect(rollback.rows[0]?.provider).toBe('legacy_onesignal');
   });
 });

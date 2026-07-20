@@ -7,6 +7,7 @@ import {
   isNotificationExpired,
   MockPushProvider,
   notificationBatchChecksum,
+  renderPrometheus,
   retryDelayMs,
   SensitiveValueCipher,
   signNotificationEventToken,
@@ -127,5 +128,31 @@ describe('notification engine primitives', () => {
     expect(finalNotificationStatus(4, 0, 4)).toBe('completed');
     expect(finalNotificationStatus(3, 1, 4)).toBe('partially_failed');
     expect(finalNotificationStatus(0, 4, 4)).toBe('failed');
+  });
+});
+
+describe('Prometheus exposition', () => {
+  it('renders deterministic escaped labels and omits non-finite values', () => {
+    expect(
+      renderPrometheus([
+        {
+          name: 'pulse_queue_jobs',
+          help: 'Queue jobs.',
+          type: 'gauge',
+          value: 2,
+          labels: { state: 'waiting', queue: 'notification."resolve"' },
+        },
+        {
+          name: 'pulse_queue_jobs',
+          help: 'Queue jobs.',
+          type: 'gauge',
+          value: Number.NaN,
+        },
+      ]),
+    ).toBe(
+      '# HELP pulse_queue_jobs Queue jobs.\n' +
+        '# TYPE pulse_queue_jobs gauge\n' +
+        'pulse_queue_jobs{queue="notification.\\"resolve\\"",state="waiting"} 2\n',
+    );
   });
 });

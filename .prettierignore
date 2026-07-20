@@ -5,4 +5,7 @@ coverage
 pnpm-lock.yaml
 graphify-out
 apps/admin/next-env.d.ts
-apps/admin/next-env.d.ts
+apps/admin/playwright-report
+apps/admin/test-results
+apps/admin/blob-report
+apps/api/openapi/openapi.json

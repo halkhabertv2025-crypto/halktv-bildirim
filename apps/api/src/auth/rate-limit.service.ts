@@ -92,7 +92,9 @@ export class RateLimitService implements OnModuleInit, OnModuleDestroy {
 
   public async onModuleDestroy(): Promise<void> {
     if (this.client.isOpen) {
-      await this.client.quit();
+      await this.client.quit().catch(() => {
+        this.client.destroy();
+      });
     }
   }
 }

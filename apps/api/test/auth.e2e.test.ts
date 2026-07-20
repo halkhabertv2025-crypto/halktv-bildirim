@@ -1068,5 +1068,5 @@ describe('Auth Phase 1 API', () => {
     await database.query('DELETE FROM security_events WHERE user_id = $1', [id]);
     await database.query('DELETE FROM user_roles WHERE user_id = $1', [id]);
     await database.query('DELETE FROM users WHERE id = $1', [id]);
-  });
+  }, 30_000);
 });

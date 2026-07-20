@@ -92,4 +92,10 @@ export class AdminController {
   ) {
     return this.admin.auditLogs(actor, resourceId);
   }
+
+  @Get('migration/overview')
+  @RequireAnyPermission('analytics.read', 'operations.manage')
+  public migrationOverview(@CurrentActor() actor: PermissionContext) {
+    return this.admin.migrationOverview(actor);
+  }
 }

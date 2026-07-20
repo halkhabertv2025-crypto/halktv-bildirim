@@ -6,24 +6,39 @@ This plan turns the approved documentation into reviewable, dependency-ordered w
 
 ## Documentation-to-module map
 
-| Documentation               | Primary modules                                                                   | Key contracts                                                                                               |
-| --------------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `SYSTEM_ARCHITECTURE.md.md` | `apps/admin`, `apps/api`, `apps/worker`, all shared packages, deployment          | Stateless API/workers, PostgreSQL authority, queues, observability, horizontal scale                        |
-| `DATABASE.md`               | `packages/database`, future Prisma migrations and repositories                    | Tenant ownership, append-only history, encryption/fingerprints, outbox, idempotency, partition-ready tables |
-| `API_SPEC.md`               | `apps/api`, `packages/shared`, future SDK                                         | `/api/v1`, request IDs, cursor pagination, standard errors, OpenAPI, idempotency                            |
-| `AUTH.md`                   | future `apps/api/src/auth`, admin session UI                                      | Argon2id, 15-minute JWT, refresh rotation/reuse detection, MFA, RBAC, dual control, rate limits             |
-| `NOTIFICATION_ENGINE.md`    | `apps/worker`, API notification services, provider contracts in `packages/shared` | State machine, IDs-only jobs, transactional outbox, deterministic retry, cancellation, finalization         |
-| `WEB_PUSH.md`               | future Web Push adapter and browser SDK                                           | Standards-based push, VAPID secret isolation, URL allowlist, service-worker safety, normalized results      |
-| `FCM.md`                    | future FCM adapter and mobile registration API                                    | 500-token batches, encrypted tokens, environment separation, normalized provider errors                     |
-| `ADMIN_PANEL.md`            | `apps/admin`, `packages/ui`                                                       | Turkish-first accessible UI, permission-aware navigation, two-stage confirmation, no raw secrets/tokens     |
-| `DEPLOYMENT.md`             | `compose.yml`, future `deploy/`, CI                                               | Environment separation, immutable images, private production data services, health gates, staged rollout    |
-| `AI_DEVELOPMENT_GUIDE.md`   | repository-wide workflow                                                          | Strict TypeScript, small PRs, no real provider calls, exact test reporting, rollback documentation          |
+| Documentation             | Primary modules                                                                   | Key contracts                                                                                               |
+| ------------------------- | --------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `SYSTEM_ARCHITECTURE.md`  | `apps/admin`, `apps/api`, `apps/worker`, all shared packages, deployment          | Stateless API/workers, PostgreSQL authority, queues, observability, horizontal scale                        |
+| `DATABASE.md`             | `packages/database`, Prisma migrations and repositories                           | Tenant ownership, append-only history, encryption/fingerprints, outbox, idempotency, partition-ready tables |
+| `API_SPEC.md`             | `apps/api`, `packages/shared`, migration tooling                                  | `/api/v1`, request IDs, cursor pagination, standard errors, OpenAPI, idempotency                            |
+| `AUTH.md`                 | `apps/api/src/auth`, admin session UI                                             | Argon2id, 15-minute JWT, refresh rotation/reuse detection, MFA, RBAC, dual control, rate limits             |
+| `NOTIFICATION_ENGINE.md`  | `apps/worker`, API notification services, provider contracts in `packages/shared` | State machine, IDs-only jobs, transactional outbox, deterministic retry, cancellation, finalization         |
+| `WEB_PUSH.md`             | Web Push adapter and browser SDK                                                  | Standards-based push, VAPID secret isolation, URL allowlist, service-worker safety, normalized results      |
+| `FCM.md`                  | FCM adapter and mobile registration API                                           | 500-token batches, encrypted tokens, environment separation, normalized provider errors                     |
+| `ADMIN_PANEL.md`          | `apps/admin`, `packages/ui`                                                       | Turkish-first accessible UI, permission-aware navigation, two-stage confirmation, no raw secrets/tokens     |
+| `DEPLOYMENT.md`           | `compose.yml`, `deploy/`, CI                                                      | Environment separation, immutable images, private production data services, health gates, staged rollout    |
+| `AI_DEVELOPMENT_GUIDE.md` | repository-wide workflow                                                          | Strict TypeScript, small PRs, no real provider calls, exact test reporting, rollback documentation          |
 
 ## Dependency-ordered milestones and pull requests
 
+## Implementation status — 2026-07-20
+
+- Milestones 0–5 are implemented in the repository with automated unit,
+  integration and database coverage.
+- Milestone 6 provider adapters and safe staging guards are implemented.
+  Provider soak/load evidence still requires an isolated staging environment.
+- PR-028 deployment scaffolding, Prometheus/Grafana starter assets, backup and
+  restore tooling, runbooks, OpenAPI drift, dependency, credential, container
+  and browser-test CI gates are implemented.
+- PR-029 remains operationally incomplete until a human-owned staging
+  deployment and disaster-recovery rehearsal produce reviewed evidence.
+- PR-030 migration inventory/import/reconciliation and guarded cutover tooling
+  are implemented. Real cohorts, observation windows, production traffic
+  changes and OneSignal decommissioning remain human-controlled operations.
+
 ### Milestone 0 — Foundation
 
-1. **PR-001: Monorepo and local infrastructure** — pnpm workspace, Turborepo, strict TypeScript, ESLint, Prettier, app/package shells, PostgreSQL/Redis Compose, mock provider contracts. This is the only implementation covered by the current task.
+1. **PR-001: Monorepo and local infrastructure** — pnpm workspace, Turborepo, strict TypeScript, ESLint, Prettier, app/package shells, PostgreSQL/Redis Compose, mock provider contracts.
 2. **PR-002: CI foundation** — locked install, lint, formatting check, type-check, unit tests, builds, dependency scan, secret scan.
 
 ### Milestone 1 — Durable data layer

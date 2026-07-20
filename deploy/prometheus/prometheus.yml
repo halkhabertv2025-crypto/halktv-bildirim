@@ -1,0 +1,18 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: pulse-api
+    metrics_path: /api/v1/internal/prometheus
+    static_configs:
+      - targets: [api:3001]
+        labels:
+          component: api
+
+  - job_name: pulse-worker
+    metrics_path: /internal/prometheus
+    static_configs:
+      - targets: [worker:3002]
+        labels:
+          component: worker
